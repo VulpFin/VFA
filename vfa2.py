@@ -455,10 +455,14 @@ class Writer2:
                  level: int = 0, dedup: bool = True, password: Optional[bytes] = None,
                  kdf: Tuple[int, int, int] = (3, 256 * 1024, 4), use_scrypt: bool = False,
                  header_extra: bytes = b"", min_reader: int = 1, required_extra: int = 0, cdc: bool = False,
-                 progress: Optional[Callable[[int], None]] = None, executor=None, max_pending: int = 1):
+                 progress: Optional[Callable[[int], None]] = None, executor=None, max_pending: int = 1,
+                 base: "Optional[Archive2]" = None):
         """coder: 0 stored, 1 vulp-tans. filt: a filter id, an (id, params) tuple, or None = choose per chunk
         (classify(); needs a real coder). A chunk the coder cannot shrink is stored instead.
-        header_extra / min_reader / required_extra exist so tests can write what a future VFA would."""
+        header_extra / min_reader / required_extra exist so tests can write what a future VFA would.
+        base: an unlocked archive to append to. Its header and chunks are copied to f unchanged, and what is added
+        next follows them; an added path replaces base's entry of that path. f must not be base's own file, and base
+        must stay open until close(). Encryption follows base (password and kdf are not used)."""
         if not (1 << 12) <= chunk_size <= MAX_CHUNK: raise ValueError("chunk_size must be 4 KiB .. 1 GiB")
         if coder not in CODERS or CODERS[coder].encode is None: raise ValueError(f"coder {coder} cannot encode")
         if isinstance(filt, int): filt = (filt, b"")
@@ -492,6 +496,14 @@ class Writer2:
         self.dedup_min = min(DEDUP_MIN, smin)
         self.dedup_segments = self.dedup_bytes = 0
         self.data_key = self.index_key = None
+        self.base = base
+        self.n_base = 0; self.replaced: set = set()                 # base entries; normalized paths added again
+        self.base_chunks: Dict[Tuple[int, int], List[int]] = {}     # (raw_size, raw_crc) -> base's chunk indexes
+        self.dedup_doc = {"segments": 0, "bytes": 0}                # dedup counters carried over from base
+        self.closed = False
+        if base is not None:
+            self._resume(base)
+            return
         req = 0; kdf_id = aead = kp = kt = km = 0; salt = b"\0" * 16
         if password is not None:
             req |= RF_ENCRYPTED; aead = AEAD_AESGCM; salt = os.urandom(16)
@@ -505,7 +517,70 @@ class Writer2:
         body += header_extra
         self._out(body + struct.pack("<I", crc32(body)))
         _trace(f"Writer2.__init__: wrote {self.header_size}-byte header")
-        self.closed = False
+
+    def _resume(self, base):
+        """Start from an existing archive: take over its keys, entries and chunk list, and copy its header and chunk
+        frames byte for byte. The copy is also the integrity check: base's own digest must match.
+
+        A reader may ignore optional things it does not know; a writer may not, since they could describe the very
+        bytes it is about to change (a recovery record, say). So anything unknown is refused here."""
+        if base.entries is None: raise VFAError("Call unlock() before appending.")
+        newer = "Refusing to append: the archive has {} this version does not know. Use a newer VFA."
+        if base.digest_kind != DIGEST_SHA256: raise VFAError(newer.format(f"digest kind {base.digest_kind}, which"))
+        if base.optional_features & ~KNOWN_OPTIONAL:
+            raise VFAError(newer.format(f"optional features 0x{base.optional_features & ~KNOWN_OPTIONAL:x}, which"))
+        if base.header_size != HEADER_SIZE: raise VFAError(newer.format("header fields"))
+        self.header_size = base.header_size
+        self.data_key, self.index_key = base.data_key, base.index_key
+        if base.encrypted: self.dedup = self.cdc = False
+        self.chunks = list(base.chunks)
+        self.entries = [{"type": e["entry_type"], "path": e["path"], "mode": e["mode"], "mtime": e["mtime"],
+                         "mtime_ns": e["mtime_ns"], "size": e["size"], "meta": e["meta"], "extents": e["extents"]}
+                        for e in base.entries]
+        self.n_base = len(self.entries)
+        # writing the parsed index again must give the same bytes; otherwise it holds something that would be lost
+        if self._index_bytes([(t, 0, d) for t, d in base.records.items()]) != base.read_index():
+            raise VFAError(newer.format("index data"))
+        self.routing = base.routing()
+        old = base.routing_doc().get("dedup")
+        if isinstance(old, dict):
+            for k in self.dedup_doc:
+                if type(old.get(k)) is int: self.dedup_doc[k] = old[k]
+        for i, c in enumerate(self.chunks): self.base_chunks.setdefault((c[1], c[2]), []).append(i)
+        pos, end = 0, base.index_off
+        while pos < end:
+            n = min(1 << 22, end - pos); self._out(base.arc[pos:pos + n]); pos += n
+        h = self.hasher.copy(); h.update(base.arc[end:len(base.arc)])
+        if h.digest() != base.digest: raise VFAError("Refusing to append: archive integrity check FAILED")
+        _trace(f"Writer2._resume: copied {self.pos} bytes, {len(self.chunks)} chunks, {self.n_base} entries")
+
+    def _in_base(self, raw) -> Optional[int]:
+        """The base chunk with exactly these bytes, if any: found by size and CRC32, then decoded and compared."""
+        if not self.dedup or not self.base_chunks: return None
+        for i in self.base_chunks.get((len(raw), crc32(raw)), ()):
+            try:
+                if self.base._decode_chunk(i) == raw: return i
+            except VFAError: pass                        # e.g. a newer coder: not comparable, so store the data again
+        return None
+
+    def _drop_replaced(self):
+        """Remove base's entries for paths that were added again. A hardlink to such a file becomes a file of its own
+        with the same extents: it keeps its content instead of following the path to the new version."""
+        if not self.replaced: return
+        files = {}; keep = []
+        for e in self.entries[:self.n_base]:
+            k = vx._norm(e["path"])
+            if k not in self.replaced: keep.append(e)
+            elif e["type"] == ET_FILE: files[k] = e
+        for e in keep:
+            if e["type"] != ET_HARDLINK: continue
+            try: meta = json.loads(e["meta"].decode("utf-8")); target = files.get(vx._norm(meta["hardlink_to"]))
+            except (ValueError, KeyError, TypeError, AttributeError): continue
+            if target is None: continue
+            del meta["hardlink_to"]
+            e.update(type=ET_FILE, size=target["size"], extents=target["extents"],
+                     meta=json.dumps(meta, ensure_ascii=False).encode("utf-8") if meta else b"")
+        self.entries[:self.n_base] = keep; self.n_base = len(keep)
 
     def _out(self, b):
         self.f.write(b); self.hasher.update(b); self.pos += len(b)
@@ -555,6 +630,9 @@ class Writer2:
         if h is not None and h in self.by_hash:
             idx = self.by_hash[h]
             _trace(f"Writer2._flush: reusing identical chunk index={idx} raw={len(raw)}")
+        elif (idx := self._in_base(raw)) is not None:
+            self.by_hash[h] = idx
+            _trace(f"Writer2._flush: reusing chunk index={idx} of the archive being appended to, raw={len(raw)}")
         else:
             coder = self.coder; info = None
             # vulp-cm picks its filter the way vulp-lz does (BCJ, for one, helps both the same way)
@@ -584,6 +662,7 @@ class Writer2:
         e = {"type": etype, "path": path.replace("\\", "/"), "mode": mode & 0xFFFFFFFF, "mtime": sec, "mtime_ns": ns,
              "size": size, "meta": meta or b"", "extents": []}
         self.entries.append(e)
+        if self.base is not None: self.replaced.add(vx._norm(e["path"]))
         kind = ET_NAMES[etype] if isinstance(etype, int) and 0 <= etype < len(ET_NAMES) else str(etype)
         _trace(f"Writer2._entry: recorded {kind} {e['path']}")
         return e
@@ -690,9 +769,12 @@ class Writer2:
         self._flush()
         while self.pending_chunks:
             self._drain_one()
+        self._drop_replaced()
         if self.routing:                     # non-critical: readers that do not know it skip it
             doc = {"v": 1, "chunks": self.routing}
-            if self.cdc: doc["dedup"] = {"segments": self.dedup_segments, "bytes": self.dedup_bytes}
+            if self.cdc or any(self.dedup_doc.values()):
+                doc["dedup"] = {"segments": self.dedup_doc["segments"] + self.dedup_segments,
+                                "bytes": self.dedup_doc["bytes"] + self.dedup_bytes}
             rt = json.dumps(doc, separators=(",", ":"), sort_keys=True).encode("utf-8")
             records = [(XR_ROUTING, 0, rt), *records]
         raw = self._index_bytes(records)
@@ -771,7 +853,7 @@ class Archive2(vx.Extractable):
             raise VFAError(f"Archive needs a VFA2 reader of version {min_reader}; this one is version {READER_VERSION}. Use a newer VFA.")
         if req & ~KNOWN_REQUIRED:
             raise VFAError(f"Archive requires features 0x{req & ~KNOWN_REQUIRED:x} this reader does not understand. Use a newer VFA.")
-        self.header_size = hsize
+        self.header_size = hsize; self.optional_features = opt
         self.encrypted = bool(req & RF_ENCRYPTED)
         if self.encrypted and (aead != AEAD_AESGCM or kdf_id not in (KDF_ARGON2ID, KDF_SCRYPT)):
             raise VFAError(f"Unknown encryption (aead {aead}, kdf {kdf_id}); use a newer VFA.")
@@ -782,13 +864,17 @@ class Archive2(vx.Extractable):
         self.header = {"format": "VFA2", "version": self.spec_version, "flags": req, "default_method": None, "default_level": None}
         _trace(f"Archive2._parse_header: spec={self.spec_version} encrypted={self.encrypted} header_bytes={self.header_size}")
 
+    def routing_doc(self) -> dict:
+        """The ROUTING index record, or {} if the archive has none."""
+        data = getattr(self, "records", {}).get(XR_ROUTING)
+        if not data: return {}
+        try: doc = json.loads(data.decode("utf-8"))
+        except ValueError: return {}                        # debug information only: never fail on it
+        return doc if isinstance(doc, dict) else {}
+
     def routing(self) -> List[dict]:
         """Why each chunk got its filter and coder (ROUTING index record), or [] if the archive has none."""
-        data = getattr(self, "records", {}).get(XR_ROUTING)
-        if not data: return []
-        try: doc = json.loads(data.decode("utf-8"))
-        except ValueError: return []                        # debug information only: never fail on it
-        chunks = doc.get("chunks") if isinstance(doc, dict) else None
+        chunks = self.routing_doc().get("chunks")
         if not isinstance(chunks, list): return []
         return [c for c in chunks if isinstance(c, dict) and type(c.get("chunk")) is int]
 
@@ -844,6 +930,14 @@ class Archive2(vx.Extractable):
             if password is None: raise VFAError("This archive is encrypted; a password is required.", code=5)
             kdf_id, kt, km, kp, salt = self.kdf
             self.data_key, self.index_key = _derive_keys(password.encode("utf-8"), kdf_id, kt, km, kp, salt)
+        self._parse_index(self.read_index())
+        _trace(f"Archive2.unlock: loaded {len(self.entries)} entries and {len(self.chunks)} chunks")
+        if not NATIVE and any(c[3] != 0 or c[4] != 0 for c in self.chunks):
+            vx.LOGGER.warning(f"Decoding with the slow pure-Python reference codec: {NATIVE_PROBLEM}")
+        return self.entries
+
+    def read_index(self) -> bytes:
+        """The decrypted, checked index payload."""
         fh = self._read_frame_header(self.index_off, INDEX_MAGIC, "Index")
         if fh["end"] != len(self.arc) or fh["coder"] or fh["filter"] or fh["params_len"]:
             raise VFAError("Index frame is malformed (corrupted archive, or written by a newer VFA).")
@@ -851,11 +945,7 @@ class Archive2(vx.Extractable):
         _, raw = self._frame_payload(fh, self.index_key)
         if len(raw) != fh["raw_size"] or crc32(raw) != fh["raw_crc"]:
             raise VFAError("Index failed its CRC32 check (corrupted archive).")
-        self._parse_index(raw)
-        _trace(f"Archive2.unlock: loaded {len(self.entries)} entries and {len(self.chunks)} chunks")
-        if not NATIVE and any(c[3] != 0 or c[4] != 0 for c in self.chunks):
-            vx.LOGGER.warning(f"Decoding with the slow pure-Python reference codec: {NATIVE_PROBLEM}")
-        return self.entries
+        return raw
 
     def _parse_index(self, raw: bytes):
         _trace(f"Archive2._parse_index: parsing {len(raw)} index bytes")

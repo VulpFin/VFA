@@ -40,6 +40,9 @@ vfa c data.vfa ./data --format vfa2 --solid --level 9
 # vulp-lz elsewhere. Slow both ways (about 1 MB/s to create and to extract).
 vfa c data.vfa ./data --format vfa2 --solid --method cm
 
+# Add files to an existing archive (VFA1 or VFA2). In VFA2, a path that is already there is replaced.
+vfa a data.vfa ./more
+
 # Which version is this?
 vfa --version
 
