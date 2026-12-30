@@ -74,7 +74,7 @@ int vulp_cm_decode(const uint8_t *in, size_t in_len, int tbits, uint8_t *out, si
  * 50-byte triangle records, and plain leftovers. dec: 0 predicts coordinates as f32 bit patterns, 3..5 as decimals
  * with that many places (1 and 2 are allowed). Both directions run the same model at about the same speed (several
  * MB/s). Memory: at most 64 MiB of tables (less for small meshes), plus 10-20 bytes per triangle for an ordinary
- * closed mesh and at most 360 for triangles that share nothing. The payload must be used up exactly. */
+ * closed mesh and at most 480 for triangles that share nothing. The payload must be used up exactly. */
 #define VULP_STL_MODEL   1
 #define VULP_STL_MAXDEC  5
 #define VULP_STL_MAXRAW  ((size_t)1 << 28)

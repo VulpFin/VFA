@@ -1721,6 +1721,42 @@ def t2_stl(work, quick):
             c.unlock(None)
             if b"".join(bytes(x) for x in c.iter_entry(c.entries[0])) != real: bad.append((len(real), claimed))
     check("vfa2 stl: a file that shrinks or grows while being read is stored as read", not bad, str(bad))
+    # odd and damaged STL files: whatever the bytes are, they come back
+    body = big[84:84 + 50 * 400]; nan = bytearray(body); text = (b"facet normal 0 0 1\n outer loop\n  vertex 1.5 2.25 3\n" * 500)[:len(body)]
+    for _ in range(300): struct.pack_into("<I", nan, 50 * rnd.randrange(400) + 4 * rnd.randrange(12), rnd.choice(odd))
+    oddf = {f"count {c}": bytes(80) + struct.pack("<I", c) + body for c in (0, 1, 399, 401, 85899345, 85899346, 0x7fffffff, 0xffffffff)}      # 50 * 85899346 passes 2^32
+    oddf |= {f"{k} trailing bytes": stl_file(ball[:100]) + rnd.randbytes(k) for k in (1, 49, 50, 4095, 4096, 9000)}
+    oddf |= {"NaNs and infinities": big[:80] + struct.pack("<I", 400) + nan, "text with a matching count": b"solid x".ljust(80) + struct.pack("<I", 400) + text,
+             "binary named solid": b"solid x".ljust(80) + struct.pack("<I", 400) + body, "records out of step": big[:80] + struct.pack("<I", 400) + body[7:] + bytes(7),
+             "zeroed middle": big[:80] + struct.pack("<I", 400) + body[:5000] + bytes(9000) + body[14000:], "all 0xff": b"\xff" * 80 + struct.pack("<I", 400) + b"\xff" * 20000}
+    bad = []
+    for kw in (dict(coder=V2.CODER_LZ), dict(coder=V2.CODER_CM, solid=True, chunk_size=5000), dict(coder=V2.CODER_LZ, chunk_size=4096, cdc=True)):
+        p = build2(work / "stl_oddf.vfa", [(f"z/{i}", b) for i, b in enumerate(oddf.values())], filt=None, stl=True, **kw)
+        with vx.open_container(str(p)) as c:
+            c.unlock(None); got = {e["path"]: b"".join(bytes(x) for x in c.iter_entry(e)) for e in c.entries if e["entry_type"] == vx.ET_FILE}
+        bad += [(k, kw) for i, (k, b) in enumerate(oddf.items()) if got[f"z/{i}"] != b]
+    check(f"vfa2 stl: {len(oddf)} odd STL files (wrong counts, trailing data, NaNs, text, ...) come back exactly", not bad, str(bad[:4]))
+    # damaged archives with vulp-stl chunks: refused with a VFAError, or the damage did not matter
+    src3 = {"z/a.stl": stl_file(ball[:300]) + b"tail", "z/b.txt": b"hello " * 300}; res = {"refused": 0, "identical": 0}; bad = []
+    p = build2(work / "stl_dmg.vfa", list(src3.items()), coder=V2.CODER_LZ, filt=None, stl=True); arc_b = p.read_bytes(); q = work / "stl_dmg2.vfa"
+    for k in range(200 if quick else 1500):
+        m, how = mutate(arc_b, rnd); q.write_bytes(m)
+        try:
+            with vx.open_container(str(q)) as c:
+                c.unlock(None); same = all(b"".join(bytes(x) for x in c.iter_entry(e)) == src3[e["path"]] for e in c.entries if e["entry_type"] == vx.ET_FILE)
+            res["identical"] += same
+            if not same: bad.append((how, "wrong output"))
+        except vx.VFAError: res["refused"] += 1
+        except Exception as ex: bad.append((how, repr(ex)))
+    check(f"vfa2 stl: damaged archives are refused cleanly, never wrong {res}", not bad and res["refused"], str(bad[:4]))
+    # the worker count allows for meshes whose triangles share nothing, but only when a large STL file is packed
+    import vfa as V
+    large = work / "stl_large.stl"; nt = (17 << 20) // 50
+    with open(large, "wb") as f: f.write(bytes(80) + struct.pack("<I", nt)); f.truncate(84 + 50 * nt)
+    a = V.build_argparser().parse_args(["c", "x.vfa", "y", "--format", "vfa2", "--stl", "on", "--threads", "8", "--max-ram-mib", "1024"])
+    n1, n2 = (V._v2_workers(a, list(V.iter_tree([str(x)])), V2.CODER_LZ, 1 << 26) for x in (large, d / "a_ball.stl")); large.unlink()
+    check("vfa2 stl: the memory budget covers the largest mesh a chunk can hold", V2.stl_model_bytes(1 << 26) == (64 + 352) << 20 and n1 < n2
+          and n1 * ((128 << 20) + V2.stl_model_bytes(84 + 50 * nt)) <= 1 << 30, f"{n1} workers with a 17 MB STL file, {n2} without")
     # 4. appending, the pure-Python fallback, and refusals by name
     plain = work / "stl_app.vfa"; vfa("c", plain, "m/b_note.txt", "--format", "vfa2", cwd=top); vfa("a", plain, "m/d_dec.STL", "--stl", "on", cwd=top)
     by, _ = coder_of(plain); check("vfa2 stl: 'vfa a --stl on' appends an STL chunk to an ordinary archive", by["d_dec.STL"] == {S} and by["b_note.txt"] == {V2.CODER_LZ}, str(by))

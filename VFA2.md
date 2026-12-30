@@ -377,7 +377,7 @@ hashed contexts in one table of 2^b slots (b = bit length of the triangle count 
 mixer as in vulp-cm. Walks along the open edges of a vertex stop after 64 steps, so no input makes decoding slow.
 
 **Cost:** about 8–20 MB/s in both directions. Memory: up to 64 MiB of tables, plus 10–20 bytes per triangle for an
-ordinary closed model, and at most 360 bytes per triangle (480 MiB for a 64 MiB chunk) if no triangles share anything.
+ordinary closed model, and at most 480 bytes per triangle (320 MiB for a 64 MiB chunk) if no triangles share anything.
 
 ## Writer behaviour (vfa.py / Writer2)
 

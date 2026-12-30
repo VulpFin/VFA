@@ -186,9 +186,11 @@ STL_MIN, STL_CHUNK = 1 << 12, 1 << 26        # writer: smallest STL file worth i
 STL_MIN_GAIN_PCT = 1                         # writer: keep vulp-stl only if it writes >= 1% less than vulp-lz
 
 def stl_model_bytes(raw_size: int) -> int:
-    """Memory one vulp-stl encoder or decoder uses for a chunk of ordinary triangles: 64 MiB of tables, then the
-    vertices and open edges (well below the chunk's own size, unless the triangles share nothing)."""
-    return (64 << 20) + raw_size
+    """The most memory one vulp-stl encoder or decoder can use for a chunk of raw_size bytes: 64 MiB of tables, then
+    the vertices and open edges. Triangles that share nothing need 3 of each; both arrays double as they grow, at 28
+    bytes a vertex (with the encoder's lookup) and 40 an edge, plus the old edge array while it is being copied."""
+    slots = max(1024, 1 << (3 * (raw_size // STL_RECORD)).bit_length())
+    return (64 << 20) + 88 * slots
 
 def stl_triangles(head, size: int) -> int:
     """Triangles in a binary STL file of `size` bytes that starts with head, else 0. The count in the header must

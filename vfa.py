@@ -883,7 +883,7 @@ def _use_stl(args, coder) -> bool:
     return args.stl == "on" or (args.stl == "auto" and coder == vfa2.CODER_CM)
 
 def _v2_settings(args):
-    """The VFA2 compression options shared by create and append: (coder, filter, chunk size, worker threads)."""
+    """The VFA2 compression options shared by create and append: (coder, filter, chunk size)."""
     import vfa2
     if args.method not in (None, "lz", "cm", "tans", "none", "stored"):
         raise SystemExit(f"VFA2 has the coders 'lz' (default), 'cm', 'tans' and 'stored'/'none'; --method {args.method} is a VFA1 method")
@@ -902,17 +902,41 @@ def _v2_settings(args):
         LOGGER.warning(f"Using the very slow pure-Python reference coder: {vfa2.NATIVE_PROBLEM}")
     _check_exp("--chunk-exp", args.chunk_exp, 12)
     chunk_size = 1 << args.chunk_exp
+    return coder, filt, chunk_size
+
+def _largest_stl(items) -> int:
+    """Size of the largest binary STL file among items, for the memory estimate; 1 MiB stands for all smaller ones,
+    whose meshes need little next to the coder's tables."""
+    import vfa2
+    small = 1 << 20; sizes = []
+    for path, st, et in items:
+        if et == ET_SYMLINK and not LIN:                  # archived as the file it points to
+            try: st = os.stat(path)
+            except OSError: continue
+        elif et != ET_FILE: continue
+        if st.st_size > small: sizes.append((st.st_size, str(path)))
+    for size, path in sorted(sizes, reverse=True):
+        try:
+            with open(path, "rb") as f: head = f.read(vfa2.STL_HEADER)
+        except OSError: continue                          # reported when the file is added
+        if vfa2.stl_triangles(head, size): return size
+    return small
+
+def _v2_workers(args, items, coder, chunk_size) -> int:
+    """Worker threads for packing items within the memory budget."""
+    import vfa2
     extra = vfa2.cm_model_bytes(vfa2.cm_bits(args.level)) if coder == vfa2.CODER_CM else 0
-    if _use_stl(args, coder): extra = max(extra, vfa2.stl_model_bytes(min(chunk_size, vfa2.STL_CHUNK)))
+    if _use_stl(args, coder): extra = max(extra, vfa2.stl_model_bytes(min(chunk_size, vfa2.STL_CHUNK, _largest_stl(items))))
     workers = _parallel_workers(args.threads, chunk_size, args.max_ram_mib, enabled=coder != 0, extra_bytes=extra)
     if workers > 1:
         LOGGER.info(f"Parallel compression enabled: {workers} worker threads, up to {_parallel_pending(workers)} chunks in flight")
-    return coder, filt, chunk_size, workers
+    return workers
 
 def _v2_write(f, items, args, settings, **kw):
     """Write (or, with base=, append to) a VFA2 archive in f and close it. Returns the Writer2."""
     import vfa2
-    coder, filt, chunk_size, workers = settings
+    coder, filt, chunk_size = settings
+    workers = _v2_workers(args, items, coder, chunk_size)
     file_items = [it for it in items if it[2] == ET_FILE]
     prog = Progress(len(file_items), sum(int(getattr(st, "st_size", 0)) for _, st, _ in file_items), live=bool(args.solid))
     nfiles = 0; total = 0; t0 = time.time()
