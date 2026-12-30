@@ -12,8 +12,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define VULP_VERSION 5               /* bump when the API grows or encoder output changes (2: vulp-lz, cdc;
-                                        3: optimal parser at levels 7-9; 4: vulp-cm; 5: vulp-stl) */
+#define VULP_VERSION 6               /* bump when the API grows or encoder output changes (2: vulp-lz, cdc;
+                                        3: optimal parser at levels 7-9; 4: vulp-cm; 5: vulp-stl; 6: vulp-obj) */
 
 #define VULP_OK          0
 #define VULP_E_CORRUPT  -1           /* the encoded data is invalid; never "best effort" output */
@@ -81,6 +81,15 @@ int vulp_cm_decode(const uint8_t *in, size_t in_len, int tbits, uint8_t *out, si
 int vulp_stl_probe(const uint8_t *rec, size_t nt);         /* encoder: best dec for nt records, -1: not triangles */
 int vulp_stl_encode(const uint8_t *in, size_t n, int dec, size_t prefix, size_t nt, uint8_t *out, size_t cap, size_t *out_len);
 int vulp_stl_decode(const uint8_t *in, size_t in_len, int dec, size_t prefix, size_t nt, uint8_t *out, size_t n);
+
+/* OBJ ("vulp-obj", coder 5): Wavefront OBJ text (vulp_obj.c). The payload describes itself. The encoder takes any bytes
+ * and returns VULP_E_SPACE for what it cannot or should not code. Memory: at most 48 MiB of tables, plus at most 12
+ * bytes per byte of text (3 or 4 for ordinary files). The payload must be used up exactly. */
+#define VULP_OBJ_MODEL      1
+#define VULP_OBJ_MAXCORNERS 255
+#define VULP_OBJ_MAXRAW     ((size_t)1 << 28)
+int vulp_obj_encode(const uint8_t *in, size_t n, uint8_t *out, size_t cap, size_t *out_len);
+int vulp_obj_decode(const uint8_t *in, size_t in_len, uint8_t *out, size_t n);
 
 /* Content-defined chunking (gear rolling hash) for the writer's cross-chunk dedup. Writes segment END offsets to
  * cuts (at most max_cuts) and returns how many; the last cut is always n (for n > 0). Encoder only. */

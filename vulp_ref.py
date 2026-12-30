@@ -848,3 +848,563 @@ def stl_decode(payload, n: int, dec: int, prefix: int, nt: int) -> bytes:
     z = _STL(None, p, dec, prefix, nt, n).run()
     if z.ip != len(p): _bad()
     return bytes(z.out)
+
+# ---------------------------------------------------------------- vulp-obj (coder 5): meshes written as text (OBJ)
+# A transcription of the decoder in vulp/vulp_obj.c (read that file for the description). The encoder's parser and its
+# choice of formats are not part of the format, so there is no encoder here. Slow (about 20 KB/s).
+
+OBJ_MAXRAW = 1 << 28
+_OBJ_LIM = 10 ** 18; _OBJ_F32_LIM = 0x7f7fffff; _OBJ_ONE = 1 << 30; _OBJ_HEAD = 26
+_FIXED, _FREE, _F32 = 0, 1, 2
+_LIT, _ROWV, _ROWT, _ROWN, _ROWF, _ROWL = range(6)
+_EXC, _NEG0 = 1, 2
+_PRINT_F, _SHORTEST = 0, 18
+
+def _h64(v): v &= (1 << 64) - 1; return _hm(v & _M32, v >> 32)
+
+def _put_dec(s, dec, strip, pt0, neg0):
+    a = abs(s); sign = "-" if s < 0 or (neg0 and not s) else ""
+    if strip:
+        if not a: dec = 0
+        while dec > 0 and a % 10 == 0: a //= 10; dec -= 1
+    b = str(a).rjust(dec + 1, "0")
+    if dec: b = b[:-dec] + "." + b[-dec:]
+    return sign + b + (".0" if pt0 and not dec else "")
+
+def _put_f32(b, prt, pt0):
+    """The f32 with bits b as text; None if the format has no plain decimal for it."""
+    e = (b >> 23) & 255; fb = 150 - e; m = (b & 0x7fffff) | 0x800000; sign = "-" if b >> 31 else ""
+    if not b & 0x7fffffff: return sign + "0" + (".000000" if prt == _PRINT_F else ".0" if pt0 else "")
+    if not e: m &= 0x7fffff
+    if fb < -16: return None
+    if fb <= 0: I = m << -fb; F = 0; fb = 1
+    elif fb > 60:
+        if prt != _PRINT_F: return None
+        I = F = 0; fb = 1
+    else: I = m >> fb; F = m & ((1 << fb) - 1)
+    if prt != _PRINT_F and not I and fb > 37: return None
+    half = 1 << (fb - 1); d = [0] + ([int(c) for c in str(I)] if I else []); dot = len(d); sig = dot - 1
+    if prt not in (_PRINT_F, _SHORTEST) and sig > prt: return None
+    q = 0
+    while True:
+        if q == 6 if prt == _PRINT_F else prt != _SHORTEST and sig == prt: break
+        if prt == _SHORTEST:
+            if sig and (2 * half - F if F > half else F) <= (5 ** q - 1) >> (30 - q): break
+            if q == 26: return None
+        F *= 10; d.append(F >> fb); F &= 2 * half - 1
+        if sig or d[-1]: sig += 1
+        if len(d) > 60: return None
+        q += 1
+    if F > half or (F == half and d[-1] & 1):
+        i = len(d) - 1
+        while d[i] == 9: d[i] = 0; i -= 1
+        d[i] += 1
+    if prt != _PRINT_F:
+        if prt != _SHORTEST and dot - 1 == prt and d[0]: return None
+        while len(d) > dot and not d[-1]: d.pop()
+    whole = "".join(map(str, d[0 if d[0] else 1:dot])) or "0"; frac = "".join(map(str, d[dot:]))
+    return sign + whole + ("." + frac if frac else ".0" if pt0 else "")
+
+def _div_round(v, u): return (v + u // 2) // u if v >= 0 else -((u // 2 - v) // u)
+
+def _quot(a, b): return a // b if a >= 0 else -(-a // b)      # C's division, towards zero
+
+def _howfar(d): b = d.bit_length(); return 0 if b < 4 else 1 if b < 15 else 2 if b < 21 else 3 if b < 24 else 4 if b < 28 else 5
+
+def _scale(v, sh): return v >> sh if sh > 0 else v << -sh
+
+def _top(v): return max(abs(x) for x in v).bit_length()
+
+def _unit(v):
+    t = _top(v)
+    if not t: return [0, 0, 0]
+    n = [_scale(x, t - 30) for x in v]; ln = _isqrt(sum(x * x for x in n) << 2)
+    return [-((-x << 31) // ln) if x < 0 else (x << 31) // ln for x in n]
+
+def _cross(a, b): return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+
+def _angle(a, b):
+    c = _cross(a, b); dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; s = max(abs(dot).bit_length(), _top(c))
+    if not s: return 0
+    s -= 30; c = [_scale(x, s) for x in c]
+    x = abs(_scale(dot, s)); ln = _isqrt(sum(v * v for v in c))
+    if not x and not ln: return 0
+    t = (ln << 30) // x if ln <= x else (x << 30) // ln
+    t2 = t * t >> 30; r = -12585547
+    for k in (56536074, -125018824, 207815708, -357151740, 1073717407): r = k + (r * t2 >> 30)
+    r = r * t >> 30
+    if ln > x: r = 1686629713 - r
+    return 3373259426 - r if dot < 0 else r
+
+class _ObjFmt:
+    def __init__(self, b):
+        self.kind, self.dec, self.pad = b[0], b[1], b[2]; self.prt = b[3] & 127; self.pt0 = b[3] >> 7
+        if self.kind == _F32: ok = self.prt <= _SHORTEST and not self.dec and not self.pad
+        else: ok = self.kind <= _FREE and self.dec <= 18 and self.pad <= self.dec and not self.prt and (self.kind == _FIXED or not self.pad)
+        if not ok: _bad()
+
+    def to_s(self, v):                       # v / 2^30 as a number of this format
+        if self.kind == _F32: return _ord(_fix_to_f32_30(v))
+        d = self.dec - self.pad; e = min(d, 8); v = (v * 10 ** e + (1 << 29)) >> 30
+        if d > e: v = (-_OBJ_LIM if v < 0 else _OBJ_LIM) if abs(v) > _OBJ_LIM // 10 ** (d - e) else v * 10 ** (d - e)
+        return v
+
+    def from_s(self, s):                     # and back
+        lim = 1 << 34
+        if self.kind == _F32: s = _f32_to_fix(_unord(s) if s else 0, 30)
+        else:
+            d = self.dec - self.pad; e = min(d, 8); s = _quot(s, 10 ** (d - e))
+            s = (-lim if s < 0 else lim) if abs(s) >= 1 << 33 else _quot(s * _OBJ_ONE, 10 ** e)
+        return max(-lim, min(lim, s))
+
+def _fix_to_f32_30(v):                       # the f32 nearest to v / 2^30, halves away from 0
+    b = _fix_to_f32(v)
+    return b + (10 << 23) if v else 0
+
+class _ObjGroup:
+    def __init__(self, f, nc):
+        self.f = f; self.nc = nc; self.n = 0; self.kh = self.pc = 0; self.pv = [0, 0]; self.ps = [0, 0, 0]
+        self.eq = [0] * 8; self.nbh = [0] * 8; self.eh = [0] * 8; self.dh = [0] * 8
+
+    def val(self, i): return 0 if self.fl[i] & _EXC else self.s[i]
+
+class _ObjTpl:
+    """What a template is, from its text: 1 stands for a number, 2 for a minus sign and a number that counts back."""
+    def __init__(self, s):
+        self.s = s; self.type = _LIT; self.nn = self.nc = self.k = self.tx = self.nx = 0; self.rel = False
+        marks = [c for c in s if c in (1, 2)]; c = self.nn = len(marks)
+        if not c: return
+        N = marks[0]; m = bytes((N,)); self.rel = N == 2
+        if len(set(marks)) > 1 or len(s) < 4 or c > 765 or (self.rel and s[0] not in b"fl"): _bad()
+        if s[:2] == b"l ":
+            self.type = _ROWL; self.k = 1; self.nc = c
+            if m + m in s[2:] or c > 255: _bad()
+        elif s[:2] in (b"v ", b"v\t"):
+            self.type = _ROWV
+            if not 3 <= c <= 11: _bad()
+        elif s[:3] == b"vt ":
+            self.type = _ROWT
+            if c > 8: _bad()
+        elif s[:3] == b"vn ":
+            self.type = _ROWN
+            if c != 3: _bad()
+        elif s[:2] == b"f ":
+            self.type = _ROWF; shape = 0; i = 2
+            while i < len(s):
+                if s[i] == 47: _bad()
+                if s[i] == N:
+                    for q, t in ((4, m + b"/" + m + b"/" + m), (2, m + b"/" + m), (3, m + b"//" + m), (5, m + b"/"), (1, m)):
+                        if s.startswith(t, i): break
+                    i += len(t) - 1
+                    if s[i + 1:i + 2] == m or (shape and q != shape): _bad()
+                    shape = q; self.nc += 1
+                i += 1
+            self.k = {1: 1, 5: 1, 4: 3}.get(shape, 2); self.tx = int(shape in (2, 4)); self.nx = {3: 1, 4: 2}.get(shape, 0)
+            if not 3 <= self.nc <= 255: _bad()
+        else: _bad()
+
+class _OBJ:
+    def __init__(self, p, n):
+        global _CM_TABLES
+        if _CM_TABLES is None: _CM_TABLES = _cm_tables()
+        self.p = p; self.n = n; nrec = int.from_bytes(p[:4], "little")
+        if nrec > n or p[4] > 3 or p[5]: _bad()
+        self.nrec = nrec; self.welded = p[4] & 1; self.rawn = p[4] >> 1; self.g = []
+        for k in range(4):
+            q = p[6 + 5 * k:11 + 5 * k]
+            if q[4] > 8 or (k in (0, 2) and q[4] != 3): _bad()
+            self.g.append(_ObjGroup(_ObjFmt(q), q[4]))
+        b = (n // 60).bit_length() + 3; tb = max(14, min(22, b)); self.sh = 32 - tb; self.pbits = tb - 2
+        self.t = {}; self.seen = {}; self.w = {}; self.cx = [0] * 6; self.lastnb = 0
+        self.st, self.dt = _CM_TABLES
+        self.x1 = 0; self.x2 = _M32; self.x = int.from_bytes(p[26:30], "big"); self.ip = 30
+        self.ntxt = 0; self.tpl = []; self.rec = []; self.nf = 0
+
+    # ---- decisions
+    def bit(self, nc, ms):
+        """The next bit, from contexts self.cx[:nc] and mixer weights ms. Missing table entries are at their start."""
+        t = self.t; st = self.st; sh = self.sh; cx = self.cx; at = []; x = []
+        w = self.w.get(ms)
+        if w is None: w = self.w[ms] = [20000] * 6 + [0]
+        dot = 256 * w[6]
+        for i in range(nc):
+            h = (cx[i] * 0x297A2D39) & _M32; h ^= h >> 16; h = ((h + i * 0x3C6EF35F) & _M32) >> sh
+            y = st[t.get(h, 0x80000000) >> 20]; at.append(h); x.append(y); dot += y * w[i]
+        dot >>= 16; p = min(4095, max(1, _squash(max(-2047, min(2047, dot)))))
+        r = self.x2 - self.x1; xm = self.x1 + (r >> 12) * p + (((r & 0xfff) * p) >> 12)
+        bit = 1 if self.x <= xm else 0
+        if bit: self.x2 = xm
+        else: self.x1 = xm + 1
+        while not (self.x1 ^ self.x2) & 0xff000000:
+            if self.ip >= len(self.p): _bad()
+            self.x = ((self.x << 8) | self.p[self.ip]) & _M32; self.ip += 1
+            self.x1 = (self.x1 << 8) & _M32; self.x2 = ((self.x2 << 8) | 255) & _M32
+        err = ((bit << 12) - p) * 6; goal = (1 << 22) - 1 if bit else 0
+        for i in range(nc):
+            v = t.get(at[i], 0x80000000); n = v & 1023; q = v >> 10; d = goal - q; w[i] = _wclamp(w[i] + ((x[i] * err + 8192) >> 14))
+            q += (d * self.dt[n]) >> 16 if d >= 0 else -((-d * self.dt[n]) >> 16)
+            t[at[i]] = q << 10 | (n + 1 if n < 255 else n)
+        w[6] = _wclamp(w[6] + ((256 * err + 8192) >> 14))
+        return bit
+
+    def num(self, id, a, b, c):
+        hm = _hm; cx = self.cx; node = 1
+        for _ in range(6):
+            k = hm(id, node); cx[0] = k; cx[1] = hm(k, a + 1); cx[2] = hm(k, b + 0x1000); cx[3] = hm(k, c + 0x2000)
+            cx[4] = hm(hm(k, a), b); cx[5] = hm(cx[4], c)
+            node = node * 2 + self.bit(6, id * 64 + node)
+        nb = node & 63
+        if nb > 61: _bad()
+        self.lastnb = nb
+        if not nb: return 0
+        k = hm(id, 0x5000); cx[0] = k; cx[1] = hm(k, nb); cx[2] = hm(k, a + 1); cx[3] = hm(k, c + 0x2000)
+        neg = self.bit(4, 2700 + id); r = 1; h = hm(id, 0x6000 + nb)
+        for i in range(nb - 2, -1, -1):
+            t = nb - 2 - i; cx[0] = k = hm(h, i)
+            if t < 4:
+                cx[1] = hm(k, r & _M32); cx[2] = hm(cx[1], neg); cx[3] = hm(cx[1], a)
+                r = r * 2 + self.bit(4, 2750 + t)
+            else: r = r * 2 + self.bit(1, 2760 + min(i, 40))
+        return -r if neg else r
+
+    def text(self, kind):
+        n = self.num(41, kind, 0, 0); hm = _hm; cx = self.cx
+        if n < 1 or (kind and n > 64) or n > 2 * self.n - self.ntxt: _bad()
+        self.ntxt += n; b1 = b2 = b3 = 0; out = bytearray()
+        for i in range(n):
+            node = 1; ii = min(i, 255)
+            for k in range(8):
+                cx[0] = hm(90 + kind, node); cx[1] = hm(cx[0], b1); cx[2] = hm(cx[1], b2); cx[3] = hm(cx[2], b3)
+                cx[4] = hm(hm(cx[0], ii), 0x300)
+                node = node * 2 + self.bit(5, 3620 + (k == 0))
+            b3 = b2; b2 = b1; b1 = node & 255; out.append(b1)
+        return bytes(out)
+
+    # ---- lines
+    def lines(self):
+        hm = _hm; cx = self.cx; s1 = {}; s2 = {}; a = b = c = h = 0; room = self.n; tpl = self.tpl
+        for _ in range(self.nrec):
+            k1 = hm(a, b) >> 16; k2 = hm(hm(a, b), c) >> 16; g2 = s2.get(k2, 0); g1 = s1.get(k1, 0)
+            cx[0] = hm(60, h & 255); cx[1] = hm(61, hm(a, g2)); cx[2] = hm(62, k2); cx[3] = hm(63, hm(k2, h & 15))
+            hit = self.bit(4, 3560); h = h * 2 + hit; t = g2
+            if not hit and g1 != g2:
+                cx[0] = hm(64, g1); cx[1] = hm(65, hm(a, g1)); cx[2] = hm(66, k1)
+                hit = self.bit(3, 3561); t = g1
+            if not hit:
+                t = self.num(40, min(a, 63), 0, 0)
+                if not 0 <= t <= len(tpl): _bad()
+                if t == len(tpl):
+                    T = _ObjTpl(self.text(0))
+                    if (T.type == _ROWV and T.nn != 3 + self.g[3].nc) or (T.type == _ROWT and T.nn != self.g[1].nc): _bad()
+                    tpl.append(T)
+            if t >= len(tpl): _bad()
+            T = tpl[t]; room -= len(T.s)
+            if room < 0: _bad()
+            self.rec.append(T)
+            if T.type >= _ROWF: self.nf += T.nn
+            elif T.type != _LIT: self.g[T.type - _ROWV].n += 1
+            s1[k1] = s2[k2] = t; c = b; b = a; a = t
+        if self.g[3].nc: self.g[3].n = self.g[0].n
+
+    # ---- values
+    def spare(self, g, salt, m, last, i, ms):
+        hm = _hm; cx = self.cx; nd = 1; pm = abs(m).bit_length()
+        for _ in range(5):
+            h = hm(salt, nd); cx[0] = h; cx[1] = hm(h, pm); cx[2] = hm(h, last + 100); cx[3] = hm(cx[1], i); cx[4] = hm(cx[2], i)
+            nd = nd * 2 + self.bit(5, ms + nd)
+        if nd & 31 > g.f.dec: _bad()
+        return nd & 31
+
+    def value(self, gi, at, i, alt, p, kind):
+        g = self.g[gi]; hm = _hm; cx = self.cx; gk = 2 if gi == 3 else gi; S = 2900 + gk * 100; salt = gi * 0x1357; a = alt[0]
+        cx[0] = hm(30 + salt, i); cx[1] = hm(cx[0], g.eh[i]); k = self.bit(2, S); g.eh[i] = (g.eh[i] * 2 + k) & 15
+        if k: g.s[at] = self.text(1); g.fl[at] = _EXC; g.eq[i] = g.eq[i] << 2 & _M32; return
+        x = None
+        for k in range(3):
+            if alt[k] in alt[:k]: continue
+            h = hm(hm(7 + salt, k), kind)
+            cx[0] = hm(h, i); cx[1] = hm(h, g.eq[i] & 0xff); cx[2] = hm(cx[0], g.pc); cx[3] = hm(hm(h, g.eq[i] & 15), g.pc)
+            if self.bit(4, S + 10 + k * 8 + i):
+                x = alt[k]; g.pc = (g.pc * 4 + k + 1) & 255; g.eq[i] = (g.eq[i] << 2 | k + 1) & _M32; break
+        else: g.pc = g.pc * 4 & 255; g.eq[i] = g.eq[i] << 2 & _M32
+        sh = 32 - self.pbits; seen = self.seen; u = i + salt
+        h1 = hm(hm(u, _h64(g.pv[0])), _h64(g.pv[1])) >> sh
+        h2 = (hm(hm(hm(u, _h64(g.ps[0])), _h64(g.ps[1])), _h64(g.ps[2])) >> sh) + (1 << self.pbits)
+        h3 = (hm(hm(u, _h64(a)), 7) >> sh) + (2 << self.pbits)
+        if x is None:
+            cv = (seen.get(h1, 0), a + seen.get(h2, 0), seen.get(h3, 0))
+            for k in range(3):
+                if cv[k] in cv[:k]: continue
+                h = hm(17 + salt, k)
+                cx[0] = hm(h, i); cx[1] = hm(h, g.kh & 0xff); cx[2] = hm(cx[0], g.kh & 0xfff); cx[3] = hm(hm(h, g.pc), g.kh & 15)
+                if self.bit(4, S + 40 + k * 8 + i): x = cv[k]; g.kh = (g.kh << 2 | k + 1) & _M32; break
+        limit = _OBJ_F32_LIM if g.f.kind == _F32 else _OBJ_LIM
+        if x is None:
+            v = 1; q = p; dd = 0; g.kh = g.kh << 2 & _M32
+            if g.f.kind == _FREE:
+                g.dh[i] = dd = self.spare(g, 41 + salt, p, g.dh[i], i, S + 65); v = 10 ** dd; q = _div_round(p, v)
+            x = q + self.num(8 + gk * 9 + min(kind, 2) * 3 + min(i, 2), g.nbh[i], g.nbh[i - 1] if i else 64, min(dd, 3) * 2 + (kind == 1))
+            g.nbh[i] = self.lastnb
+            if abs(x) > limit // v: _bad()
+            x *= v
+        if abs(x) > limit: _bad()
+        seen[h1] = x; seen[h2] = x - a; seen[h3] = x
+        g.pv = [x, g.pv[0]]; g.ps = [x - a, g.ps[0], g.ps[1]]; fl = 0
+        if not x: cx[0] = hm(11 + salt, i); cx[1] = hm(cx[0], g.pc); fl = _NEG0 if self.bit(2, S + 5) else 0
+        g.s[at] = x; g.fl[at] = fl
+
+    def row(self, gi, r, A, B, C, kind):
+        g = self.g[gi]; nc = g.nc; g.pc = 0
+        for i in range(nc):
+            a = 0 if A is None else g.val(A * nc + i); b = a if B is None else g.val(B * nc + i); c = b if C is None else g.val(C * nc + i)
+            p = a
+            if kind == 0: p = (a + b) >> 1
+            elif kind == 1: p = a + b - c - ((a + b - 2 * c) >> 3)
+            elif kind == 3: p = a + b - c
+            self.value(gi, r * nc + i, i, (a, b, c), a if abs(p) > _OBJ_LIM else p, kind)
+        g.done[r] = 1
+
+    # ---- faces
+    def efind(self, a, b):
+        for n, e in enumerate(reversed(self.eo[a])):         # newest first
+            if n == _WALK: return None
+            if e[1] == b: return e
+        return None
+
+    def rowno(self, gi, cands, frm, lim, ctx):
+        cx = self.cx; hm = _hm; tried = []; ah = self.ah
+        for v, ct in cands:
+            if v >= lim or v in tried: continue
+            nt = len(tried); h = hm(hm(50 + gi, ct), nt); a = ah[gi]
+            cx[0] = h; cx[1] = hm(h, a & 0xf); cx[2] = hm(h, a & 0xfff); cx[3] = hm(h, ctx + 0x100); cx[4] = hm(hm(h, ctx), a & 0xff)
+            if self.bit(5, 3300 + gi * 64 + ct * 8 + nt): ah[gi] = (a << 3 | ct) & _M32; return v
+            tried.append(v)
+        ah[gi] = (ah[gi] << 3 | 7) & _M32
+        d = frm + self.num(5 + gi, self.lastnb, cands[0][1], 0)
+        if not 0 <= d < lim: _bad()
+        return d
+
+    def face(self, T, f):
+        hm = _hm; cx = self.cx; n = T.nc; k = T.k; g0 = self.g[0]; c2r = self.c2r; r2c = self.r2c
+        ids = []; r = []; fresh = []; uvold = self.maxr[1]
+        for j in range(n):
+            cd = []; jj = min(j, 3); j2 = min(j, 2); nv = len(c2r)
+            def cand(v, t):
+                if v < nv and len(cd) < 16 and all(v != x[0] for x in cd): cd.append((v, t))
+            if j >= 2:
+                for i, e in enumerate(self.eo[ids[0]][:-5:-1]): cand(e[1], i if j == n - 1 else i + 4)
+            if j:
+                for i, e in enumerate(self.ei[ids[j - 1]][:-5:-1]): cand(e[0], 4 + i if j >= 2 else i)
+            if self.np:
+                for i in range(3): cand(self.p1[i], 8 + i)
+                if j: cand(ids[j - 1] + 1, 11)
+                cand(self.p1[j2] + 1, 12)
+                if self.np > 1:
+                    for i in range(3): cand(self.p2[i], 13 + i)
+            cd = [x for x in cd if x[0] not in ids[:4]]
+            h = hm(jj + (4 if n > 4 else n - 3) * 8, 1); hist = self.hist; pat = self.pat
+            cx[0] = h; cx[1] = hm(h, hist & 0xfff); cx[2] = hm(h, hist & 0xffffff)
+            c3 = hm(h, cd[0][1] if cd else 99); cx[4] = hm(c3, pat & 0xffff); cx[3] = hm(c3, hist & 63); cx[5] = hm(hm(h, len(cd)), pat)
+            isnew = self.bit(6, 3500 + jj); fresh.append(isnew); self.hist = (hist << 1 | isnew) & _M32
+            frm = r[j - 1] if j else c2r[self.p1[0]] if self.np else 0
+            if isnew:
+                A = r[j - 1] if j else c2r[self.p1[2]] if self.np else None
+                B = r[0] if j >= 2 else c2r[self.p1[1]] if self.np else None; C = None; kind = 0 if j == 2 else 2
+                self.pat = (pat << 4 | 14) & _M32
+                raw = self.rowno(0, ((self.maxr[0], 0), (frm + 1, 1)), frm, g0.n, 20 + jj)
+                if r2c[raw] is not None: _bad()
+                if j == 2:
+                    e = self.efind(ids[1], ids[0])
+                    if e is not None: C = c2r[e[2]]; kind = 1
+                if j == 3 and n == 4: C = r[1]; kind = 3
+                if j > 3: B = r[j - 2]; C = r[j - 3]
+                if C is None and self.np: C = c2r[nv - 1]
+                self.row(0, raw, A, B, C, kind)
+                got = nv; c2r.append(raw); r2c[raw] = got; self.eo.append([]); self.ei.append([])
+            else:
+                got = None
+                for i, (v, t) in enumerate(cd):
+                    h = hm(hm(jj, 2), t); pat = self.pat
+                    cx[0] = h; cx[1] = c1 = hm(h, i); cx[2] = hm(h, pat & 0xff); cx[3] = hm(c1, pat & 0xfff)
+                    cx[4] = hm(c1, pat); cx[5] = hm(c1, self.hist & 0x1ff)
+                    if self.bit(6, 3510 + j2 * 16 + t): got = v; self.pat = (pat << 4 | t) & _M32; break
+                if got is None:
+                    self.pat = (self.pat << 4 | 15) & _M32
+                    got = (ids[j - 1] if j else self.p1[0] if self.np else 0) + self.num(1 + jj, self.lastnb, self.pat & 0xff, 0)
+                    if not 0 <= got < nv: _bad()
+                raw = c2r[got]
+                if not self.welded:
+                    old = raw; raw = self.rowno(0, ((old, 2), (self.maxr[0], 3), (frm + 1, 4)), frm, g0.n, 24 + jj)
+                    if r2c[raw] is None:
+                        r2c[raw] = got; g0.done[raw] = 1
+                        g0.s[raw * 3:raw * 3 + 3] = g0.s[old * 3:old * 3 + 3]; g0.fl[raw * 3:raw * 3 + 3] = g0.fl[old * 3:old * 3 + 3]
+                    elif r2c[raw] != got: _bad()
+                    c2r[got] = raw
+            self.maxr[0] = max(self.maxr[0], raw + 1); ids.append(got); r.append(raw); f[j * k] = raw
+        tw = [self.efind(ids[(j + 1) % n], ids[j]) for j in range(n)]
+        at = [[None] * n, [None] * n]
+        for m in range(2):
+            off = T.nx if m else T.tx; g = self.g[m + 1]
+            if not off: continue
+            for j in range(n):
+                p = tw[j - 1]; a = b = None; c = self.at[m][r[j]]; l = at[m][j - 1] if j else self.lastat[m]
+                if tw[j] is not None: a = tw[j][3][m][0]
+                if p is not None: b = p[3][m][1]
+                ctx = (a is not None) | (b is not None) << 1 | (a == b) << 2 | (c is not None) << 3 | (c == a) << 4 | fresh[j] << 5 | (l == a or l == b) << 6
+                if m and T.tx: ctx |= (at[0][j] >= uvold) << 7
+                if l is None: l = 0
+                cd = [(v, t) for t, v in enumerate((a, b, c)) if v is not None] + [(self.maxr[m + 1], 3), (l, 4), (r[j], 5), (l + 1, 6)]
+                got = self.rowno(m + 1, cd, l, g.n, ctx)
+                f[j * k + off] = at[m][j] = self.at[m][r[j]] = self.lastat[m] = got
+                self.maxr[m + 1] = max(self.maxr[m + 1], got + 1)
+            if m: continue
+            u = at[0]; done = g.done
+            for j in range(n):
+                if done[u[j]]: continue
+                A = B = C = None; kind = 2; pv = u[j - 1]; nx = u[(j + 1) % n]; pp = u[j - 2]
+                if done[pv] and done[nx]:
+                    A = pv; B = nx; kind = 0; e = tw[(j + 1) % n]
+                    if n == 4 and done[pp]: C = pp; kind = 3
+                    if n == 3 and e is not None and e[3][0][0] == nx and e[3][0][1] == pv and e[3][0][2] is not None: C = e[3][0][2]; kind = 1
+                elif done[pv]:
+                    A = pv
+                    if n > 3 and done[pp]: B = pp
+                else: A = nx if done[nx] else self.lastuv
+                self.row(1, u[j], A, B, C, kind); self.lastuv = u[j]
+        for j in range(n):
+            e = tw[j]
+            if e is not None and any(e is x for x in tw[:j]): tw[j] = e = None
+            if e is not None:
+                for L in (self.eo[e[0]], self.ei[e[1]]):
+                    for i in range(len(L) - 1, -1, -1):
+                        if L[i] is e: del L[i]; break
+                self.nopen -= 1
+        for j in range(n):
+            if tw[j] is None and self.nopen < self.emax:
+                a = (j + 1) % n; b = (j + 2) % n; e = (ids[j], ids[a], ids[b], [(x[a], x[j], x[b]) for x in at])
+                self.eo[ids[j]].append(e); self.ei[ids[a]].append(e); self.nopen += 1
+        self.p2 = self.p1; self.p1 = ids[-3:]; self.np = min(self.np + 1, 2)
+
+    def poly(self, T, f):
+        for j in range(T.nn):
+            l = self.lastl; cd = ((l + 1, 6), (l, 5)) if j else ((l, 6), (l + 1, 5))
+            self.lastl = f[j] = self.rowno(0, cd, l, self.g[0].n, 29 if j else 28)
+
+    # ---- normals
+    def sums(self, pos, sm, vsum, owner):
+        for T, f in self.faces:
+            if T.type != _ROWF: continue
+            n = T.nc; k = T.k; o = pos[f[0] * 3:f[0] * 3 + 3]
+            u = [[pos[f[j * k] * 3 + i] - o[i] for i in range(3)] for j in range(n)]; t = max(_top(x) for x in u)
+            if not t: continue
+            t -= 25 if n > 4 else 29; u = [[_scale(x, t) for x in v] for v in u]; N = [0, 0, 0]
+            for j in range(1, n - 1): N = [x + y for x, y in zip(N, _cross(u[j], u[j + 1]))]
+            nn = _unit(N)
+            for j in range(n):
+                w = _angle([x - y for x, y in zip(u[(j + 1) % n], u[j])], [x - y for x, y in zip(u[j - 1], u[j])])
+                c = [x * w >> 30 for x in nn]; ow = self.r2c[f[j * k]]; v = vsum[ow]
+                for i in range(3): v[i] += c[i]
+                if T.nx:
+                    q = f[j * k + T.nx]; owner[q] = ow; s = sm[q]
+                    for i in range(3): s[i] += c[i]; s[3 + i] += nn[i]
+
+    def normals(self):
+        g = self.g[2]; p = self.g[0]; f = g.f; hm = _hm; cx = self.cx; ONE = _OBJ_ONE
+        pos = [p.val(i) for i in range(p.n * 3)]
+        if p.f.kind == _F32:
+            e = 166 - (max(map(abs, pos), default=0) >> 23); pos = [_f32_to_fix(_unord(x), e) for x in pos]
+        sm = [[0] * 6 for _ in range(g.n)]; vsum = [[0] * 3 for _ in self.c2r]; owner = [None] * g.n; fol = {}
+        self.sums(pos, sm, vsum, owner); hh = 0; score = [0, 0, 0]; nb = [0, 0, 0]
+        for r in range(g.n):
+            at = r * 3; s = sm[r]; pr = [s[:3], s[3:], vsum[owner[r]] if owner[r] is not None else s[:3]]
+            pr = [[max(-16 * ONE, min(16 * ONE, x)) for x in v] if self.rawn else _unit(v) for v in pr]
+            best = score.index(min(score)); P = pr[best]; dq = _howfar(max(abs(x - y) for v in pr for x, y in zip(v, P)))
+            k1 = k2 = 0; c = [None] * 3
+            for x in P: k2 = hm(k2, _h64((x + (1 << 13)) >> 14))
+            k2 = (k2 >> 16) + 65536; c[1] = fol.get(k2)
+            if r:
+                for k in range(3): k1 = hm(k1, _h64(g.val(at - 3 + k)))
+                k1 >>= 16; c[0] = r - 1; c[2] = fol.get(k1)
+            hit = 0
+            for w in range(3):
+                if c[w] is None or c[w] in c[:w]: continue
+                q = c[w] * 3; h = hm(80, w); far = _howfar(max(abs(f.from_s(g.val(q + k)) - P[k]) for k in range(3)))
+                cx[0] = h; cx[1] = hm(h, hh & 255); cx[2] = hm(h, far + 100); cx[3] = hm(hm(h, far), hh & 15)
+                hit = self.bit(4, 3570 + w)
+                if hit: g.s[at:at + 3] = g.s[q:q + 3]; g.fl[at:at + 3] = g.fl[q:q + 3]; break
+            hh = (hh * 2 + hit) & _M32; ab = [abs(x) for x in P]; big = ab.index(max(ab)); o = ((big + 1) % 3, (big + 2) % 3, big)
+            for k in range(3):
+                if hit: break
+                a = at + o[k]; v = P[o[k]]; u = 1; dd = ex = fl = 0
+                if k == 2 and not self.rawn:
+                    s = f.from_s(g.val(at + o[0])); t = f.from_s(g.val(at + o[1]))
+                    if abs(s) <= ONE and abs(t) <= ONE and s * s + t * t < ONE * ONE:
+                        s = _isqrt(ONE * ONE - s * s - t * t); v = -s if v < 0 else s
+                cx[0] = hm(81, k); cx[1] = hm(cx[0], g.eh[o[k]]); w = self.bit(2, 3575); g.eh[o[k]] = (g.eh[o[k]] * 2 + w) & 15
+                if w: g.s[a] = self.text(1); g.fl[a] = _EXC; continue
+                q = f.to_s(v)
+                if f.kind == _FREE: dd = self.spare(g, 82, q, dq, 0, 3580); u = 10 ** dd; q = _div_round(q, u)
+                if f.kind == _F32: ex = max(0, min(20, 30 - abs(v).bit_length()))
+                x = q + self.num(36 + k, nb[k], nb[k - 1] if k else nb[2] + 64, dq * 32 + ex); nb[k] = self.lastnb
+                if abs(x) > (_OBJ_F32_LIM if f.kind == _F32 else _OBJ_LIM) // u: _bad()
+                x *= u
+                if not x: cx[0] = hm(83, k); cx[1] = hm(cx[0], P[o[k]] < 0); fl = _NEG0 if self.bit(2, 3612) else 0
+                g.s[a] = x; g.fl[a] = fl
+            if r: fol[k1] = r
+            fol[k2] = r; vv = [f.from_s(g.val(at + k)) for k in range(3)]
+            for w in range(3): score[w] += (min(2 * ONE, sum(abs(x - y) for x, y in zip(vv, pr[w]))) - score[w]) >> 3
+
+    # ---- the whole payload
+    def run(self):
+        self.lines(); g = self.g
+        for x in g: m = x.n * x.nc; x.s = [0] * m; x.fl = bytearray(m); x.done = bytearray(x.n)
+        nv = g[0].n; self.c2r = []; self.r2c = [None] * nv; self.eo = []; self.ei = []; self.at = [[None] * nv, [None] * nv]
+        self.nopen = 0; self.emax = self.n // 16 + 1024; self.p1 = self.p2 = [0] * 3; self.np = self.lastl = self.hist = self.pat = 0
+        self.maxr = [0] * 3; self.ah = [0] * 3; self.lastat = [None] * 2; self.lastuv = None; self.faces = []
+        for T in self.rec:
+            if T.type < _ROWF: continue
+            if not nv: _bad()
+            f = [0] * T.nn; self.face(T, f) if T.type == _ROWF else self.poly(T, f); self.faces.append((T, f))
+        for k in (0, 1, 3):
+            for l in range(g[k].n):
+                if not g[k].done[l]: self.row(k, l, l - 1 if l else None, l - 2 if l > 1 else None, None, 2)
+        if g[2].n: self.normals()
+        if self.ip != len(self.p): _bad()
+        return self.render()
+
+    def number(self, g, i):
+        f = g.f; s = g.s[i]; neg0 = g.fl[i] & _NEG0
+        if g.fl[i] & _EXC: return s
+        if f.kind == _F32: t = _put_f32(_unord(s) | (0x80000000 if neg0 else 0), f.prt, f.pt0)
+        elif f.kind == _FREE: t = _put_dec(s, f.dec, True, f.pt0, neg0)
+        else: t = _put_dec(s, f.dec - f.pad, False, False, neg0) + ("." if f.pad and f.pad == f.dec else "") + "0" * f.pad
+        if t is None: _bad()
+        return t.encode()
+
+    def render(self):
+        out = bytearray(); at = [0] * 4; rows = [0] * 3; faces = iter(self.faces)
+        for T in self.rec:
+            if T.type == _LIT: out += T.s
+            else:
+                nums = []
+                if T.type >= _ROWF:
+                    for c, v in enumerate(next(faces)[1]):
+                        if T.rel:
+                            w = c % T.k; v -= rows[0 if not w else 1 if w == T.tx else 2]
+                            if v >= 0: _bad()
+                            nums.append(b"%d" % v)
+                        else: nums.append(b"%d" % (v + 1))
+                else:
+                    for c in range(T.nn): k = 3 if T.type == _ROWV and c >= 3 else T.type - _ROWV; nums.append(self.number(self.g[k], at[k])); at[k] += 1
+                    rows[T.type - _ROWV] += 1
+                parts = T.s.split(b"\2" if T.rel else b"\1"); out += parts[0]
+                for a, b in zip(nums, parts[1:]): out += a; out += b
+            if len(out) > self.n: _bad()
+        if len(out) != self.n: _bad()
+        return bytes(out)
+
+def obj_decode(payload, n: int) -> bytes:
+    p = bytes(payload)
+    if not 0 <= n <= OBJ_MAXRAW: raise ValueError("bad parameters")
+    if len(p) < _OBJ_HEAD + 4: _bad()
+    return _OBJ(p, n).run()

@@ -224,6 +224,47 @@ static PyObject *py_stl_decode(PyObject *self, PyObject *args)
     return res;
 }
 
+static PyObject *py_obj_encode(PyObject *self, PyObject *args)
+{
+    Py_buffer in;
+    int rc;
+    PyObject *res;
+    size_t cap, out_len = 0;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "y*", &in)) return NULL;
+    if (in.len > MAX_IN) { PyBuffer_Release(&in); return err(VULP_E_PARAM); }
+    cap = (size_t)in.len + 4096;                     /* only output smaller than the input is useful */
+    res = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)cap);
+    if (!res) { PyBuffer_Release(&in); return NULL; }
+    Py_BEGIN_ALLOW_THREADS
+    rc = vulp_obj_encode((const uint8_t *)in.buf, (size_t)in.len, (uint8_t *)PyBytes_AS_STRING(res), cap, &out_len);
+    Py_END_ALLOW_THREADS
+    PyBuffer_Release(&in);
+    if (rc == VULP_E_SPACE) { Py_DECREF(res); Py_RETURN_NONE; }
+    if (rc != VULP_OK) { Py_DECREF(res); return err(rc); }
+    if (_PyBytes_Resize(&res, (Py_ssize_t)out_len) < 0) return NULL;
+    return res;
+}
+
+static PyObject *py_obj_decode(PyObject *self, PyObject *args)
+{
+    Py_buffer in;
+    Py_ssize_t n;
+    int rc;
+    PyObject *res;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "y*n", &in, &n)) return NULL;
+    if (n < 0 || n > MAX_IN) { PyBuffer_Release(&in); return err(VULP_E_PARAM); }
+    res = PyBytes_FromStringAndSize(NULL, n);
+    if (!res) { PyBuffer_Release(&in); return NULL; }
+    Py_BEGIN_ALLOW_THREADS
+    rc = vulp_obj_decode((const uint8_t *)in.buf, (size_t)in.len, (uint8_t *)PyBytes_AS_STRING(res), (size_t)n);
+    Py_END_ALLOW_THREADS
+    PyBuffer_Release(&in);
+    if (rc != VULP_OK) { Py_DECREF(res); return err(rc); }
+    return res;
+}
+
 static PyObject *py_cdc(PyObject *self, PyObject *args)
 {
     Py_buffer in;
@@ -260,6 +301,8 @@ static PyMethodDef methods[] = {
     {"stl_probe", py_stl_probe, METH_VARARGS, "stl_probe(records) -> decimals that suit these 50-byte records, -1 if not triangles"},
     {"stl_encode", py_stl_encode, METH_VARARGS, "stl_encode(data, decimals, prefix, triangles) -> bytes, or None if it would not be smaller"},
     {"stl_decode", py_stl_decode, METH_VARARGS, "stl_decode(payload, raw_size, decimals, prefix, triangles) -> bytes (ValueError if corrupt)"},
+    {"obj_encode", py_obj_encode, METH_VARARGS, "obj_encode(data) -> bytes, or None if it would not be smaller"},
+    {"obj_decode", py_obj_decode, METH_VARARGS, "obj_decode(payload, raw_size) -> bytes (ValueError if corrupt)"},
     {"cdc", py_cdc, METH_VARARGS, "cdc(data, min_size, avg_log, max_size) -> list of segment end offsets"},
     {NULL, NULL, 0, NULL}
 };

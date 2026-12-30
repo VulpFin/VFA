@@ -9,9 +9,10 @@
  *                                 Also decodes everything back and exits 1 on any mismatch.
  *                                 Then vulp-lz (levels 6 and 9), content-defined chunking and vulp-cm (the first
  *                                 CM_DIGEST bytes, table bits 16) are hashed into the same line, and vulp-stl on the
- *                                 same prefix read as an STL file, whatever it is (0 and 4 decimals).
+ *                                 same prefix read as an STL file, whatever it is (0 and 4 decimals),
+ *                                 and vulp-obj on the same prefix.
  *   vulpcli fuzz FILE N SEED      encode FILE (tANS, vulp-lz, and vulp-cm on its first CM_FUZZ bytes), then decode N
- *                                 corrupted/truncated variants (every 16th one vulp-cm, every 8th vulp-stl). Built with sanitizers,
+ *                                 corrupted/truncated variants (every 16th one vulp-cm, every 8th vulp-stl, every 8th vulp-obj). Built with sanitizers,
  *                                 the oracle is "no crash, no sanitizer report"; prints how many were refused.
  */
 #include "vulp.h"
@@ -29,6 +30,7 @@ static const struct { int id; uint8_t p[2]; size_t plen; } CONFIGS[] = {
 #define CM_FUZZ   1024
 #define CM_BITS   16
 #define STL_FUZZ  8084      /* the 84-byte header and 160 triangles */
+#define OBJ_FUZZ  8192
 
 static size_t stl_prefix(size_t n) { return n >= 84 ? 84 : 0; }
 static size_t stl_count(size_t n) { return (n - stl_prefix(n)) / 50; }
@@ -135,6 +137,16 @@ static int digest(const char *path)
         }
         free(st);
     }
+    if (!bad) {                     /* vulp-obj; output that would not fit in m+4096 counts as empty */
+        size_t m = n < CM_DIGEST ? n : CM_DIGEST, olen = 0, cap = m + 4096;
+        uint8_t *ob = (uint8_t *)malloc(cap);
+        int rc = ob ? vulp_obj_encode(in, m, ob, cap, &olen) : VULP_E_NOMEM;
+        if (rc == VULP_E_SPACE) olen = 0;
+        else if (rc != VULP_OK || vulp_obj_decode(ob, olen, back, m) != VULP_OK || memcmp(back, in, m)) bad = 1;
+        h = crc(h, ob, olen);
+        if (!bad) printf(" obj=%lu", (unsigned long)olen);
+        free(ob);
+    }
     printf(" digest=%08lx%s\n", (unsigned long)h, bad ? " ROUNDTRIP-FAIL" : "");
     free(in); free(flt); free(enc); free(dec); free(back);
     return bad;
@@ -149,8 +161,8 @@ static uint32_t rnd(void)                       /* xorshift64* */
 
 static int fuzz(const char *path, long iters, unsigned long seed)
 {
-    size_t n, len[4], i, ncm, nst;
-    uint8_t *in = slurp(path, &n), *enc[4], *mut, *out;
+    size_t n, len[5], i, ncm, nst, nob;
+    uint8_t *in = slurp(path, &n), *enc[5], *mut, *out;
     long it, refused = 0, same = 0, differ = 0;
     if (!in) { fprintf(stderr, "cannot read %s\n", path); return 1; }
     if (n > (1u << 20)) n = 1u << 20;
@@ -164,10 +176,15 @@ static int fuzz(const char *path, long iters, unsigned long seed)
     nst = n < STL_FUZZ ? n : STL_FUZZ;
     enc[3] = (uint8_t *)malloc(nst * 2 + 4096);
     if (!enc[3] || vulp_stl_encode(in, nst, 0, stl_prefix(nst), stl_count(nst), enc[3], nst * 2 + 4096, &len[3]) != VULP_OK) return 1;
+    nob = n < OBJ_FUZZ ? n : OBJ_FUZZ;
+    enc[4] = (uint8_t *)malloc(nob * 2 + 4096); len[4] = 0;
+    if (!enc[4]) return 1;
+    if (vulp_obj_encode(in, nob, enc[4], nob * 2 + 4096, &len[4]) != VULP_OK)
+        len[4] = 0;                            /* refused (it holds bytes 1 or 2): fuzz an empty payload */
     rng_state = seed * 0x9E3779B97F4A7C15ULL + 1;
     for (it = 0; it < iters; it++) {
-        int k = (it & 15) == 15 ? 2 : (it & 7) == 6 ? 3 : (int)(it & 1);   /* tANS / vulp-lz alternately, and the others */
-        size_t ref_n = k == 2 ? ncm : k == 3 ? nst : n, elen = len[k], mlen = elen, j, flips, outn = ref_n;
+        int k = (it & 15) == 15 ? 2 : (it & 7) == 6 ? 3 : (it & 7) == 5 ? 4 : (int)(it & 1);   /* tANS / vulp-lz alternately, and the others */
+        size_t ref_n = k == 2 ? ncm : k == 3 ? nst : k == 4 ? nob : n, elen = len[k], mlen = elen, j, flips, outn = ref_n;
         uint32_t how = rnd() % 4;
         int rc;
         mut = (uint8_t *)malloc(elen + 1);
@@ -182,7 +199,8 @@ static int fuzz(const char *path, long iters, unsigned long seed)
                 if (how == 1) mut[i] ^= (uint8_t)(1u << (rnd() % 8)); else mut[i] = (uint8_t)rnd();
             }
         }
-        rc = k == 3 ? vulp_stl_decode(mut, mlen, how == 3 ? (int)(rnd() % 6) : 0, stl_prefix(outn), stl_count(outn), out, outn)
+        rc = k == 4 ? vulp_obj_decode(mut, mlen, out, outn)
+           : k == 3 ? vulp_stl_decode(mut, mlen, how == 3 ? (int)(rnd() % 6) : 0, stl_prefix(outn), stl_count(outn), out, outn)
            : k == 2 ? vulp_cm_decode(mut, mlen, CM_BITS, out, outn)
            : k ? vulp_lz_decode(mut, mlen, out, outn) : vulp_tans_decode(mut, mlen, out, outn);
         if (rc != VULP_OK) refused++;
@@ -191,8 +209,8 @@ static int fuzz(const char *path, long iters, unsigned long seed)
         free(mut);
     }
     /* "differ" is not a format failure by itself: VFA2 checks every decoded chunk against its CRC32 */
-    printf("fuzz %s: %ld cases (tANS + vulp-lz + vulp-cm + vulp-stl), refused %ld, identical %ld, decoded-but-different %ld\n", path, iters, refused, same, differ);
-    free(in); free(enc[0]); free(enc[1]); free(enc[2]); free(enc[3]); free(out);
+    printf("fuzz %s: %ld cases (tANS + vulp-lz + vulp-cm + vulp-stl + vulp-obj), refused %ld, identical %ld, decoded-but-different %ld\n", path, iters, refused, same, differ);
+    free(in); free(enc[0]); free(enc[1]); free(enc[2]); free(enc[3]); free(enc[4]); free(out);
     return 0;
 }
 
