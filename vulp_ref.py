@@ -9,7 +9,7 @@ Two jobs:
      and each decoder to accept exactly what the other produced.
   2. A fallback decoder if the _vulp extension is missing (slow: roughly 1 MB/s).
 
-Same API as the _vulp extension: tans_encode, tans_decode, filter_fwd, filter_inv, cost. Integer arithmetic only.
+Same API as the _vulp extension (except lz_encode and stl_probe, which only the writer needs). Integer arithmetic only.
 """
 import struct
 
@@ -518,3 +518,333 @@ def cm_decode(payload, n: int, tbits: int) -> bytes:
                 x1 = (x1 << 8) & _M32; x2 = ((x2 << 8) | 255) & _M32; x = ((x << 8) | p[ip]) & _M32; ip += 1
     if ip != len(p): raise ValueError("corrupt encoded data")
     return bytes(out)
+
+# ---------------------------------------------------------------- vulp-stl (coder 4): binary STL meshes
+# A transcription of vulp/vulp_stl.c (read that file for the description), encoder and decoder in one like there.
+# Python integers do not overflow, so only products of 32-bit hashes are masked. Slow (about 10 KB/s).
+
+STL_MAXDEC = 5; STL_MAXRAW = 1 << 28
+_WALK = 64; _ORD_MAX = 0x7FFFFFFF; _DEC_MAX = 1 << 40
+
+def _hm(a, b):
+    h = ((a * 0x9E3779B1) ^ (((b + 0x7F4A7C15) & _M32) * 0x85EBCA6B)) & _M32
+    h ^= h >> 15; h = (h * 0x2C1B3C6D) & _M32
+    return h ^ (h >> 13)
+
+def _bad(): raise ValueError("corrupt encoded data")
+
+def _ord(b): return -(b & 0x7fffffff) if b >> 31 else b
+def _unord(o): return 0x80000000 | -o if o < 0 else o
+
+def _dec_to_f32(p10, k):
+    """The f32 nearest to k / p10, ties to even."""
+    if not k: return 0
+    s = 0x80000000 if k < 0 else 0; a = abs(k); e = 0
+    while a < 1 << 62: a <<= 1; e -= 1
+    q, r = divmod(a, p10); sh = q.bit_length() - 24
+    rem = q & ((1 << sh) - 1); half = 1 << (sh - 1); q >>= sh
+    if rem > half or (rem == half and (r or q & 1)): q += 1
+    if q >> 24: q >>= 1; sh += 1
+    return s | (e + sh + 150) << 23 | (q & 0x7fffff)
+
+def _f32_to_dec(p10, b):
+    if not b & 0x7f800000: return 0
+    e = ((b >> 23) & 255) - 150; m = ((b & 0x7fffff) | 0x800000) * p10
+    if e >= 0: m = _DEC_MAX if e > 20 else m << e
+    else: m = 0 if e < -62 else (m + (1 << (-e - 1))) >> -e
+    m = min(m, _DEC_MAX)
+    return -m if b >> 31 else m
+
+def _f32_to_fix(b, k):
+    if not b & 0x7f800000: return 0
+    e = ((b >> 23) & 255) - 150 + k; m = (b & 0x7fffff) | 0x800000
+    if e >= 0: m = 1 << 61 if e > 36 else m << e
+    else: m = 0 if e < -40 else m >> -e
+    return -m if b >> 31 else m
+
+def _fix_to_f32(v):
+    if not v: return 0
+    s = 0x80000000 if v < 0 else 0; a = abs(v); sh = a.bit_length() - 24
+    if sh > 0:
+        a = (a + (1 << (sh - 1))) >> sh
+        if a >> 24: a >>= 1; sh += 1
+    else: a <<= -sh
+    return s | (sh + 110) << 23 | (a & 0x7fffff)
+
+def _isqrt(v):
+    if v < 2: return v
+    x = 1 << ((v.bit_length() + 1) >> 1)
+    while True:
+        y = (x + v // x) >> 1
+        if y >= x: return x
+        x = y
+
+def _stl_normal(p):
+    """(normal as f32 bits, the same in 2^-40 units) of the triangle p."""
+    mx = max((c >> 23) & 255 for v in p for c in v); kk = 154 - mx
+    f = [[_f32_to_fix(c, kk) for c in v] for v in p]
+    u = [f[1][i] - f[0][i] for i in range(3)]; v = [f[2][i] - f[0][i] for i in range(3)]
+    n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]
+    mg = max(abs(x) for x in n)
+    if not mg: return (0, 0, 0), [0, 0, 0]
+    s = mg.bit_length() - 30
+    n = [x >> s if s > 0 else x << -s for x in n]
+    ln = _isqrt(sum(x * x for x in n) << 2); fx = []
+    for x in n: q = (abs(x) << 41) // ln; fx.append(-q if x < 0 else q)
+    return tuple(_fix_to_f32(x) for x in fx), fx
+
+class _STL:
+    """data: the bytes to encode, or None to decode payload."""
+    def __init__(self, data, payload, dec, prefix, nt, n):
+        global _CM_TABLES
+        if _CM_TABLES is None: _CM_TABLES = _cm_tables()
+        self.st, self.dt = _CM_TABLES
+        self.enc = data is not None; self.data = data; self.dec = dec; self.p10 = 10 ** dec
+        self.prefix, self.nt, self.n = prefix, nt, n
+        self.x1 = 0; self.x2 = _M32; self.out = bytearray()       # encoder: the payload; decoder: the data
+        self.pay = payload; self.x = 0; self.ip = 0
+        if not self.enc: self.x = int.from_bytes(payload[:4], "big"); self.ip = 4
+        self.tbits = min(22, max(14, nt.bit_length() + 2)); self.pbits = self.tbits - 2
+        self.t = {}; self.w = {}                                  # sparse: missing slots have their initial value
+        self.v = []; self.eo = []; self.ei = []; self.index = {}  # eo/ei: open edges per vertex, newest last
+        self.seen = {}; self.seen_n = {}
+        self.lastnb = self.hist = self.pat = self.kh = self.nh = self.attr = 0
+        self.eq = [0] * 3; self.pvv = [0] * 2; self.prs = [0] * 3; self.nbh = [0] * 3; self.inexact = [0] * 3; self.nb2 = [0] * 3
+        self.p1 = [0] * 3; self.p2 = [0] * 3; self.pn = (0, 0, 0)
+
+    def bit(self, bit, cx, ms):
+        sh = 32 - self.tbits; t = self.t; st = self.st; idx = []; x = []
+        w = self.w.get(ms)
+        if w is None: w = self.w[ms] = [20000] * 6 + [0]
+        dot = 256 * w[6]
+        for i, c in enumerate(cx):
+            h = (c * 0x297A2D39) & _M32; h ^= h >> 16
+            j = ((h + i * 0x3C6EF35F) & _M32) >> sh; idx.append(j)
+            s = st[t.get(j, P_INIT) >> 20]; x.append(s); dot += s * w[i]
+        p = min(4095, max(1, _squash(max(-2047, min(2047, dot >> 16)))))
+        r = self.x2 - self.x1; xm = self.x1 + (r >> 12) * p + (((r & 0xfff) * p) >> 12)
+        if not self.enc: bit = self.x <= xm
+        bit = 1 if bit else 0
+        if bit: self.x2 = xm
+        else: self.x1 = xm + 1
+        while (self.x1 ^ self.x2) & 0xff000000 == 0:
+            if self.enc: self.out.append(self.x2 >> 24)
+            else:
+                if self.ip >= len(self.pay): _bad()
+                self.x = ((self.x << 8) | self.pay[self.ip]) & _M32; self.ip += 1
+            self.x1 = (self.x1 << 8) & _M32; self.x2 = ((self.x2 << 8) | 255) & _M32
+        err = ((bit << 12) - p) * 6
+        for i, j in enumerate(idx):
+            w[i] = _wclamp(w[i] + ((x[i] * err + (1 << 13)) >> 14))
+            s = t.get(j, P_INIT); n = s & 1023; q = s >> 10; d = ((1 << 22) - 1 if bit else 0) - q
+            q = q + ((d * self.dt[n]) >> 16) if d >= 0 else q - ((-d * self.dt[n]) >> 16)
+            t[j] = q << 10 | (n + 1 if n < 255 else n)
+        w[6] = _wclamp(w[6] + ((256 * err + (1 << 13)) >> 14))
+        return bit
+
+    def num(self, v, id, a, b, c):
+        m = abs(v); nb = m.bit_length() if self.enc else 0; node = 1
+        for i in range(5, -1, -1):
+            k = _hm(id, node); kab = _hm(_hm(k, a), b)
+            node = node * 2 + self.bit((nb >> i) & 1, (k, _hm(k, a + 1), _hm(k, b + 0x1000), _hm(k, c + 0x2000), kab, _hm(kab, c)), id * 64 + node)
+        nb = node & 63
+        if nb > 44: _bad()
+        self.lastnb = nb
+        if not nb: return 0
+        k = _hm(id, 0x5000); r = 1
+        neg = self.bit(v < 0, (k, _hm(k, nb), _hm(k, a + 1), _hm(k, c + 0x2000)), 2048 + id)
+        for i in range(nb - 2, -1, -1):
+            t = nb - 2 - i; bit = (m >> i) & 1; k = _hm(_hm(id, 0x6000 + nb), i)
+            if t < 4: kr = _hm(k, r); bit = self.bit(bit, (k, kr, _hm(kr, neg), _hm(kr, a)), 2100 + t)
+            else: bit = self.bit(bit, (k,), 2110 + min(i, 20))
+            r = r * 2 + bit
+        return -r if neg else r
+
+    def efind(self, a, b):
+        for e in self.eo[a][:-_WALK - 1:-1]:
+            if e[1] == b: return e
+        return None
+
+    def coord(self, v, i): return _f32_to_dec(self.p10, self.v[v][i]) if self.dec else _ord(self.v[v][i])
+
+    def vertex(self, j, id, first, vv):
+        limit = _DEC_MAX if self.dec else _ORD_MAX; nv = len(self.v); hm = _hm; out = []
+        A = id[j - 1] if j else self.p1[2] if nv else None
+        B = id[0] if j == 2 else None if first else self.p1[1]; C = None
+        if j == 2:
+            e = self.efind(id[1], id[0])
+            if e: C = e[2]
+        kind = (1 if C is not None else 0) if j == 2 else 2; pc = 0; pb = self.pbits
+        for i in range(3):
+            a = self.coord(A, i) if A is not None else 0
+            b = self.coord(B, i) if B is not None else a
+            alt = (a, b, self.coord(C, i) if C is not None else self.coord(nv - 1, i) if nv else b)
+            p = ((a + b - alt[2]) * 3 + ((a + b) >> 1)) >> 2 if C is not None else (a + b) >> 1 if j == 2 else a
+            val = 0; hit = 0; eq = self.eq[i]; x = 0
+            if self.enc: val = _f32_to_dec(self.p10, vv[i]) if self.dec else _ord(vv[i])
+            for k in range(3):
+                if alt[k] in alt[:k]: continue
+                h = hm(hm(7, k), j); hi = hm(h, i)
+                hit = self.bit(val == alt[k], (hi, hm(h, eq & 0xff), hm(hi, pc), hm(hm(h, eq & 15), pc)), 3100 + k * 3 + i)
+                if hit: x = alt[k]; break
+            pc = pc * 4 + (k + 1 if hit else 0); self.eq[i] = (eq << 2 | (k + 1 if hit else 0)) & _M32
+            prs = self.prs
+            h1 = hm(hm(i, self.pvv[0]), self.pvv[1]) >> (32 - pb)
+            h2 = (hm(hm(hm(i, prs[0] & _M32), prs[1] & _M32), prs[2] & _M32) >> (32 - pb)) + (1 << pb)
+            h3 = (hm(hm(i, a & _M32), 7) >> (32 - pb)) + (2 << pb)
+            if not hit:
+                cv = (self.seen.get(h1, 0), a + self.seen.get(h2, 0), self.seen.get(h3, 0)); kh = self.kh
+                for k in range(3):
+                    if cv[k] in cv[:k]: continue
+                    h = hm(17, k); hi = hm(h, i)
+                    hit = self.bit(val == cv[k], (hi, hm(h, kh & 0xff), hm(hi, kh & 0xfff), hm(hm(h, pc), kh & 15)), 3150 + k * 3 + i)
+                    if hit: x = cv[k]; break
+                self.kh = (kh << 2 | (k + 1 if hit else 0)) & _M32
+                if not hit:
+                    x = p + self.num(val - p, 8 + kind * 3 + i, self.nbh[i], self.nbh[i - 1] if i else 64, int(C is not None))
+                    self.nbh[i] = self.lastnb
+            if abs(x) > limit: _bad()
+            self.seen[h1] = x; self.seen[h2] = x - a; self.seen[h3] = x
+            self.pvv = [x & _M32, self.pvv[0]]; self.prs = [x - a, prs[0], prs[1]]
+            if self.dec:
+                f = _ord(_dec_to_f32(self.p10, x)); d = _ord(vv[i]) - f if self.enc else 0; h = hm(9, i)
+                no = self.bit(d != 0, (h, hm(h, self.inexact[i]), hm(9, hit + 77), hm(h, hm(x & _M32, 5))), 3120)
+                self.inexact[i] = (self.inexact[i] * 2 + no) & 255
+                x = f + self.num(d, 20, i, 0, 0) if no else f
+                if abs(x) > _ORD_MAX: _bad()
+            o = _unord(x)
+            if not o: o = self.bit(vv[i] >> 31 if self.enc else 0, (hm(11, i),), 3121) << 31
+            out.append(o)
+        return tuple(out)
+
+    def normal_code(self, nn, vv, near):
+        hm = _hm; g, fx = _stl_normal(vv); pb = self.pbits
+        vh = lambda v: hm(hm(v[0], v[1]), v[2])
+        g1 = hm(vh(self.pn), 1) >> (32 - pb); g2 = (hm(vh(g), 2) >> (32 - pb)) + (1 << pb); c = []
+        for q in (self.pn, g, *near, self.seen_n.get(g2, (0, 0, 0)), self.seen_n.get(g1, (0, 0, 0))):
+            if q not in c: c.append(q)
+        for k, q in enumerate(c):
+            close = max(min(41, abs(_f32_to_fix(q[i], 40) - fx[i]).bit_length()) for i in range(3))
+            h = hm(13, k); hc = hm(h, close)
+            if self.bit(q == nn, (h, hm(h, self.nh & 0xff), hc, hm(hc, self.nh & 15)), 3130 + k):
+                nn = q; self.nh = (self.nh << 3 | ((k + 1) & 7)) & _M32; break
+        else:
+            self.nh = (self.nh << 3) & _M32; big = 0
+            for i in (1, 2):
+                if abs(fx[i]) > abs(fx[big]): big = i
+            o = ((big + 1) % 3, (big + 2) % 3, big)
+            sc = min(max(abs(_ord(vv[k][i]) - _ord(vv[(k + 1) % 3][i])) for i in range(3)).bit_length() for k in range(3))
+            src = nn; nn = [0, 0, 0]
+            for k in range(3):
+                pd = fx[o[k]]
+                if k == 2:
+                    a = _f32_to_fix(nn[o[0]], 30); b = _f32_to_fix(nn[o[1]], 30); one = 1 << 60
+                    if abs(a) <= 1 << 30 and abs(b) <= 1 << 30 and a * a + b * b < one:
+                        pd = _isqrt((one - a * a - b * b) << 2) << 9
+                        if fx[big] < 0: pd = -pd
+                pf = _fix_to_f32(pd); ex = (pf >> 23) & 255; want = src[o[k]] if self.enc else 0
+                r = _ord(pf) + self.num(_ord(want) - _ord(pf), 24 + k, sc if k < 2 else self.nb2[2],
+                                        self.nb2[k - 1] if k else self.nb2[0] + 64, max(0, ex - 104))
+                self.nb2[k] = self.lastnb
+                if abs(r) > _ORD_MAX: _bad()
+                f = _unord(r)
+                if not f: f = self.bit(want >> 31, (hm(12, k),), 3122) << 31
+                nn[o[k]] = f
+            nn = tuple(nn)
+        self.seen_n[g1] = self.seen_n[g2] = self.pn = nn
+        return nn
+
+    def plain(self, pos, n):
+        b1 = b2 = 0
+        for i in range(pos, pos + n):
+            c = self.data[i] if self.enc else 0; node = 1
+            for k in range(7, -1, -1):
+                h = _hm(21, node); h1 = _hm(h, b1)
+                node = node * 2 + self.bit((c >> k) & 1, (h, h1, _hm(h1, b2)), 3142 + (k == 7))
+            b2 = b1; b1 = node & 255
+            if not self.enc: self.out.append(b1)
+
+    def mesh(self):
+        hm = _hm; nn = (0, 0, 0); src = [(0, 0, 0)] * 3; a = 0; rec = struct.Struct("<12IH")
+        for t in range(self.nt):
+            if self.enc:
+                f = rec.unpack_from(self.data, self.prefix + 50 * t); nn = f[:3]; src = [f[3:6], f[6:9], f[9:12]]; a = f[12]
+            id = []; vv = []
+            for j in range(3):
+                c = []; nv = len(self.v)
+                def cand(v, typ):
+                    if v < nv and len(c) < 14 and all(v != q[0] for q in c): c.append((v, typ))
+                want = self.index.get(src[j]) if self.enc else None
+                if j == 1:
+                    for i, e in enumerate(self.ei[id[0]][:-5:-1]): cand(e[0], i)
+                if j == 2:
+                    for i, e in enumerate(self.eo[id[0]][:-5:-1]): cand(e[1], i)
+                    for i, e in enumerate(self.ei[id[1]][:-5:-1]): cand(e[0], 4 + i)
+                if t:
+                    for i in range(3): cand(self.p1[i], 8 + i)
+                    if j: cand(id[j - 1] + 1, 11)
+                    cand(self.p1[j] + 1, 12)
+                    if t > 1:
+                        for i in range(3): cand(self.p2[i], 13 + i)
+                c = [q for q in c if q[0] not in id]
+                h = hm(j, 1); hc = hm(h, c[0][1] if c else 99)
+                new = self.bit(want is None, (h, hm(h, self.hist & 0xfff), hm(h, self.hist & 0xffffff), hm(hc, self.hist & 63),
+                                              hm(hc, self.pat & 0xffff), hm(hm(h, len(c)), self.pat)), 3000 + j)
+                self.hist = (self.hist << 1 | new) & _M32
+                if new:
+                    self.pat = (self.pat << 4 | 14) & _M32
+                    v = self.vertex(j, id, t == 0, src[j]); got = nv
+                    self.v.append(v); self.eo.append([]); self.ei.append([])
+                    if self.enc: self.index[v] = got
+                else:
+                    got = None
+                    for i, (q, typ) in enumerate(c):
+                        h = hm(hm(j, 2), typ); hi = hm(h, i)
+                        if self.bit(q == want, (h, hi, hm(h, self.pat & 0xff), hm(hi, self.pat & 0xfff), hm(hi, self.pat),
+                                                hm(hi, self.hist & 0x1ff)), 3010 + j * 16 + typ):
+                            got = q; self.pat = (self.pat << 4 | typ) & _M32; break
+                    if got is None:
+                        frm = id[j - 1] if j else self.p1[0]; self.pat = (self.pat << 4 | 15) & _M32
+                        got = frm + self.num(want - frm if self.enc else 0, 1 + j, self.lastnb, self.pat & 0xff, 0)
+                        if not 0 <= got < nv: _bad()
+                    v = self.v[got]
+                id.append(got); vv.append(v)
+            near = []; closed = []
+            for j in range(3):
+                e = self.efind(id[(j + 1) % 3], id[j]); closed.append(e is not None)
+                if e is not None:
+                    near.append(e[3])
+                    for lst in (self.eo[e[0]], self.ei[e[1]]): del lst[next(i for i, q in enumerate(lst) if q is e)]
+            n = self.normal_code(nn, vv, near)
+            for j in range(3):
+                if not closed[j]:
+                    e = (id[j], id[(j + 1) % 3], id[(j + 2) % 3], n); self.eo[e[0]].append(e); self.ei[e[1]].append(e)
+            if self.bit(a == self.attr, (14,), 3140): at = self.attr
+            else:
+                node = 1
+                for i in range(15, -1, -1): node = node * 2 + self.bit((a >> i) & 1, (hm(15, node),), 3141)
+                at = node & 0xffff
+            self.attr = at; self.p2 = self.p1; self.p1 = id
+            if not self.enc: self.out += rec.pack(*n, *vv[0], *vv[1], *vv[2], at)
+
+    def run(self):
+        end = self.prefix + 50 * self.nt
+        self.plain(0, self.prefix); self.mesh(); self.plain(end, self.n - end)
+        return self
+
+def _stl_check(n, dec, prefix, nt):
+    if not 0 <= dec <= STL_MAXDEC or not 0 <= n <= STL_MAXRAW or prefix < 0 or nt < 0 or prefix + 50 * nt > n:
+        raise ValueError("bad parameters")
+
+def stl_encode(data, dec, prefix, nt):
+    """Same output as the C encoder; None if it would not fit in len(data) + 4096 bytes (like _vulp.stl_encode)."""
+    d = bytes(data); _stl_check(len(d), dec, prefix, nt)
+    z = _STL(d, None, dec, prefix, nt, len(d)).run(); out = z.out + z.x1.to_bytes(4, "big")
+    return bytes(out) if len(out) <= len(d) + 4096 else None
+
+def stl_decode(payload, n: int, dec: int, prefix: int, nt: int) -> bytes:
+    p = bytes(payload); _stl_check(n, dec, prefix, nt)
+    if len(p) < 4: _bad()
+    z = _STL(None, p, dec, prefix, nt, n).run()
+    if z.ip != len(p): _bad()
+    return bytes(z.out)

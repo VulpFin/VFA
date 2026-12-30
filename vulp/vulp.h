@@ -12,8 +12,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define VULP_VERSION 4               /* bump when the API grows or encoder output changes (2: vulp-lz, cdc;
-                                        3: optimal parser at levels 7-9; 4: vulp-cm) */
+#define VULP_VERSION 5               /* bump when the API grows or encoder output changes (2: vulp-lz, cdc;
+                                        3: optimal parser at levels 7-9; 4: vulp-cm; 5: vulp-stl) */
 
 #define VULP_OK          0
 #define VULP_E_CORRUPT  -1           /* the encoded data is invalid; never "best effort" output */
@@ -69,6 +69,18 @@ int vulp_lz_decode(const uint8_t *in, size_t in_len, uint8_t *out, size_t n);
 size_t vulp_cm_bound(size_t n);
 int vulp_cm_encode(const uint8_t *in, size_t n, int tbits, uint8_t *out, size_t cap, size_t *out_len);
 int vulp_cm_decode(const uint8_t *in, size_t in_len, int tbits, uint8_t *out, size_t n);
+
+/* STL ("vulp-stl", coder 4): binary STL meshes (vulp_stl.c). The data is `prefix` plain bytes (the file header), nt
+ * 50-byte triangle records, and plain leftovers. dec: 0 predicts coordinates as f32 bit patterns, 3..5 as decimals
+ * with that many places (1 and 2 are allowed). Both directions run the same model at about the same speed (several
+ * MB/s). Memory: at most 64 MiB of tables (less for small meshes), plus 10-20 bytes per triangle for an ordinary
+ * closed mesh and at most 360 for triangles that share nothing. The payload must be used up exactly. */
+#define VULP_STL_MODEL   1
+#define VULP_STL_MAXDEC  5
+#define VULP_STL_MAXRAW  ((size_t)1 << 28)
+int vulp_stl_probe(const uint8_t *rec, size_t nt);         /* encoder: best dec for nt records, -1: not triangles */
+int vulp_stl_encode(const uint8_t *in, size_t n, int dec, size_t prefix, size_t nt, uint8_t *out, size_t cap, size_t *out_len);
+int vulp_stl_decode(const uint8_t *in, size_t in_len, int dec, size_t prefix, size_t nt, uint8_t *out, size_t n);
 
 /* Content-defined chunking (gear rolling hash) for the writer's cross-chunk dedup. Writes segment END offsets to
  * cuts (at most max_cuts) and returns how many; the last cut is always n (for n > 0). Encoder only. */
