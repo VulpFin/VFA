@@ -40,6 +40,10 @@ vfa c data.vfa ./data --format vfa2 --solid --level 9
 # vulp-lz elsewhere. Slow both ways (about 1 MB/s to create and to extract).
 vfa c data.vfa ./data --format vfa2 --solid --method cm
 
+# Binary STL models: about half the size, unpacking at about 10 MB/s. --method cm does this by itself; --stl on adds it to
+# the default method. VFA versions without this coder (2.0.0a4 and older) cannot extract those models.
+vfa c models.vfa ./models --format vfa2 --stl on
+
 # Add files to an existing archive (VFA1 or VFA2). In VFA2, a path that is already there is replaced.
 vfa a data.vfa ./more
 
