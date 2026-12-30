@@ -15,7 +15,7 @@
 
 #!/usr/bin/env python3
 from __future__ import annotations
-import argparse, getpass, io, os, sys, struct, time, pathlib, platform, json, stat, subprocess, ctypes
+import argparse, getpass, io, os, shutil, sys, struct, time, pathlib, platform, json, stat, subprocess, ctypes
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
@@ -878,12 +878,9 @@ def _collect_items(args, solid: bool):
     return items
 
 # ---------- Commands ----------
-def cmd_create_v2(args):
-    """VFA2 (see VFA2.md). Coders: lz (default), cm (vulp-cm where it beats lz), tans or stored; filter per chunk: auto (default) or forced with
-    --filter; content-defined dedup across chunks unless --no-dedup or encrypting."""
+def _v2_settings(args):
+    """The VFA2 compression options shared by create and append: (coder, filter, chunk size, worker threads)."""
     import vfa2
-    if LOGGER.level >= VLog.LEVELS["trace"]: LOGGER.trace("cmd_create_v2: creating VFA2 archive")
-    vfa2.set_logger(LOGGER)
     if args.method not in (None, "lz", "cm", "tans", "none", "stored"):
         raise SystemExit(f"VFA2 has the coders 'lz' (default), 'cm', 'tans' and 'stored'/'none'; --method {args.method} is a VFA1 method")
     coder = {"none": 0, "stored": 0, "tans": 1, "cm": vfa2.CODER_CM}.get(args.method, vfa2.CODER_LZ)
@@ -899,24 +896,24 @@ def cmd_create_v2(args):
     if coder == 1 and not vfa2.NATIVE:
         LOGGER.warning(f"Using the very slow pure-Python reference coder: {vfa2.NATIVE_PROBLEM}")
     _check_exp("--chunk-exp", args.chunk_exp, 12)
-    pw = get_password(args) if _wants_password(args) else None
-    items = _collect_items(args, args.solid)
-    file_items = [it for it in items if it[2] == ET_FILE]
-    total_files = len(file_items)
-    total_bytes = sum(int(getattr(st, "st_size", 0)) for _, st, _ in file_items)
-    prog = Progress(total_files, total_bytes, live=bool(args.solid))
     chunk_size = 1 << args.chunk_exp
     workers = _parallel_workers(args.threads, chunk_size, args.max_ram_mib, enabled=coder != 0,
                                 extra_bytes=vfa2.cm_model_bytes(vfa2.cm_bits(args.level)) if coder == vfa2.CODER_CM else 0)
-    executor_context = ThreadPoolExecutor(max_workers=workers) if workers > 1 else nullcontext()
     if workers > 1:
         LOGGER.info(f"Parallel compression enabled: {workers} worker threads, up to {_parallel_pending(workers)} chunks in flight")
+    return coder, filt, chunk_size, workers
+
+def _v2_write(f, items, args, settings, **kw):
+    """Write (or, with base=, append to) a VFA2 archive in f and close it. Returns the Writer2."""
+    import vfa2
+    coder, filt, chunk_size, workers = settings
+    file_items = [it for it in items if it[2] == ET_FILE]
+    prog = Progress(len(file_items), sum(int(getattr(st, "st_size", 0)) for _, st, _ in file_items), live=bool(args.solid))
     nfiles = 0; total = 0; t0 = time.time()
-    with open(args.output, "wb") as f, executor_context as executor:
-        w = vfa2.Writer2(f, chunk_size=chunk_size, solid=args.solid, password=pw, coder=coder, filt=filt,
+    with (ThreadPoolExecutor(max_workers=workers) if workers > 1 else nullcontext()) as executor:
+        w = vfa2.Writer2(f, chunk_size=chunk_size, solid=args.solid, coder=coder, filt=filt,
                          level=args.level, dedup=not args.no_dedup, cdc=not args.no_dedup,
-                         kdf=(args.kdf_time or 3, args.kdf_mem_kib or 256 * 1024, args.kdf_parallel or 4),
-                         progress=prog.update, executor=executor, max_pending=_parallel_pending(workers))
+                         progress=prog.update, executor=executor, max_pending=_parallel_pending(workers), **kw)
         for et, rel, st, meta in _scan_inputs(items, args):
             mode = st.st_mode & 0o7777; ns = st.st_mtime_ns
             if et == ET_DIR: w.add_dir(rel, mode, 0, meta, mtime_ns=ns)
@@ -934,6 +931,20 @@ def cmd_create_v2(args):
     prog.finish()
     LOGGER.info(f"Done in {time.time() - t0:.2f}s | files {nfiles} | src {human_bytes(total)} | chunks {len(w.chunks)} | arch {human_bytes(w.pos)}"
                 + (f" | dedup {w.dedup_segments} segments, {human_bytes(w.dedup_bytes)}" if w.cdc else ""))
+    return w
+
+def cmd_create_v2(args):
+    """VFA2 (see VFA2.md). Coders: lz (default), cm (vulp-cm where it beats lz), tans or stored; filter per chunk: auto (default) or forced with
+    --filter; content-defined dedup across chunks unless --no-dedup or encrypting."""
+    import vfa2
+    if LOGGER.level >= VLog.LEVELS["trace"]: LOGGER.trace("cmd_create_v2: creating VFA2 archive")
+    vfa2.set_logger(LOGGER)
+    settings = _v2_settings(args)
+    pw = get_password(args) if _wants_password(args) else None
+    items = _collect_items(args, args.solid)
+    with open(args.output, "wb") as f:
+        w = _v2_write(f, items, args, settings, password=pw,
+                      kdf=(args.kdf_time or 3, args.kdf_mem_kib or 256 * 1024, args.kdf_parallel or 4))
     print(f"Created {args.output} (VFA2) with {len(w.entries)} entry(s), {len(w.chunks)} chunk(s). Solid={bool(args.solid)}")
 
 def cmd_create(args):
@@ -1163,13 +1174,91 @@ def cmd_extract(args):
                                 workers=args.threads)
         LOGGER.info(f"Extracted {len(files)} file(s) to {outdir}")
 
+def _check_append_paths(old, items):
+    """Refuse additions that would leave an archive `vfa x` rejects as a whole: a path that cannot be extracted
+    safely, or one that is a file in one place and a directory in another."""
+    norm = vx._norm
+    new = {norm(str(fp)): et for fp, _, et in items}
+    for fp, _, _ in items:
+        if norm(str(fp)): vx._check_rel(str(fp))           # "." is fine: extraction ignores it
+    kinds = {norm(e["path"]): e["entry_type"] for e in old}; kinds.update(new)
+    for p in kinds:
+        parts = p.split("/")
+        for i in range(1, len(parts)):
+            d = "/".join(parts[:i])
+            if kinds.get(d, ET_DIR) != ET_DIR:
+                raise SystemExit(f"Refusing to append: {d!r} would be both a file and a directory in the archive ({p!r} is below it)")
+
+def cmd_append_v2(c, args):
+    """Append to a VFA2 archive. The result is written next to the archive and then takes its place in one step, so
+    an append that fails or is interrupted leaves the original as it was. Needs free space for a second copy."""
+    import vfa2, tempfile
+    vfa2.set_logger(LOGGER)
+    if c.arc_start != 0 or c.footer_pos + vfa2.FOOTER_SIZE != c.size:
+        raise SystemExit("Append works on a plain .vfa, not on an SFX/SFI executable")
+    if _wants_password(args) and not c.encrypted:
+        raise SystemExit("This archive is not encrypted, and append cannot encrypt it: the new files would be readable "
+                         "without a password. Leave the password out, or create a new archive.")
+    path = os.path.realpath(args.archive)                 # through a symlink: replace the archive, not the link
+    if not os.access(path, os.W_OK): raise SystemExit(f"{args.archive} is read-only")
+    before = os.stat(path)
+    settings = _v2_settings(args)
+    _unlock(c, args)
+    items = []
+    for it in _collect_items(args, args.solid):
+        if it[2] == ET_FILE and os.path.samestat(it[1], before):
+            LOGGER.warning(f"Skipping {it[0]}: it is the archive being appended to"); continue
+        items.append(it)
+    if not items: raise SystemExit("Nothing to append")
+    _check_append_paths(c.entries, items)
+    folder = os.path.dirname(path)
+    free = shutil.disk_usage(folder).free
+    if free < c.size:
+        raise SystemExit(f"Not enough free space in {folder}: append writes a new copy of the archive first "
+                         f"({human_bytes(c.size)} plus the new files; {human_bytes(free)} free)")
+    old_entries = len(c.entries); old_chunks = len(c.chunks)
+    fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".", suffix=".tmp", dir=folder)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            w = _v2_write(f, items, args, settings, base=c)
+            f.flush(); os.fsync(f.fileno())
+        c.close()                                         # Windows cannot replace a file that is open
+        if not WIN:
+            try: os.chown(tmp, before.st_uid, before.st_gid)
+            except OSError: pass
+        shutil.copymode(path, tmp)
+        now = os.stat(path)
+        if (now.st_size, now.st_mtime_ns) != (before.st_size, before.st_mtime_ns):
+            raise SystemExit(f"{args.archive} was changed by another program during the append; nothing was appended")
+        try: os.replace(tmp, path)
+        except PermissionError as e:
+            raise SystemExit(f"Cannot replace {args.archive} (is it open in another program?); nothing was appended: {e}")
+    except BaseException:
+        try: os.remove(tmp)
+        except OSError: pass
+        raise
+    added = len(w.entries) - w.n_base; replaced = old_entries - w.n_base
+    print(f"Appended {added} entry(s) to {args.archive} (VFA2)"
+          + (f", replacing {replaced}" if replaced else "")
+          + f"; {len(w.chunks) - old_chunks} new chunk(s), {len(w.entries)} entry(s) in total.")
+
+# append options that only VFA2 has, with their defaults: append to a VFA1 archive refuses them
+V2_APPEND_ONLY = {"filter": "auto", "chunk_exp": 26, "no_dedup": False, "solid": False, "solid_by": "none", "threads": 0,
+                  "max_ram_mib": 0, "winmeta": False, "posixmeta": False, "xattrs": False, "acl": False,
+                  "selinux": False, "sparse": False}
+
 def cmd_append(args):
     """Append files. Non-solid: new blocks per file. Solid: the new files continue the solid stream in new
     blocks (existing blocks are never rewritten). The archive is upgraded to VFA 1.1 (block table, SHA-256)."""
     if LOGGER.level >= VLog.LEVELS["trace"]: LOGGER.trace("cmd_append: appending to archive")
     with vx.open_container(args.archive) as c:
         if getattr(c, "format", "VFA1") == "VFA2":
-            raise SystemExit("Append to VFA2 archives is not implemented yet (the format allows it; see VFA2.md)")
+            if args.level is None: args.level = 5
+            return cmd_append_v2(c, args)
+        given = [k for k, d in V2_APPEND_ONLY.items() if getattr(args, k) != d]
+        if given: raise SystemExit(f"--{given[0].replace('_', '-')}: append to a VFA1 archive does not have this option")
+        if args.method and args.method not in NAME_TO_METHOD:
+            raise SystemExit(f"--method {args.method} is a VFA2 coder; this is a VFA1 archive")
         if c.arc_start != 0: raise SystemExit("Append works on a plain .vfa, not on an SFX/SFI executable")
         if c.verify_digest() is False: raise SystemExit("Refusing to append: archive integrity check FAILED")
         _unlock(c, args)
@@ -1259,6 +1348,42 @@ def build_argparser():
     ap.add_argument("-V", "--version", action="version", version=version_text("vfa"))
     sub = ap.add_subparsers(dest="cmd", required=True)
 
+    # options shared by create and append
+    def add_v2_options(sp):
+        sp.add_argument("--no-dedup", action="store_true", dest="no_dedup",
+                          help="VFA2: do not deduplicate repeated content across chunks")
+        sp.add_argument("--filter", default="auto",
+                          help="VFA2: filter per chunk: auto (default; classifier, reasons kept in the index) | none | delta:N | "
+                               "shuffle:K | bitshuffle:K | bcj-x86 | bcj-arm64")
+        sp.add_argument("--chunk-exp", type=int, default=26, dest="chunk_exp",
+                          help="VFA2: chunk size as power of two (default 2^26 = 64 MiB, max 2^30)")
+    def add_meta_options(sp):
+        # Windows / POSIX meta
+        sp.add_argument(
+            "--winmeta",
+            action="store_true",
+            help="Windows: store attributes/ACL/ADS/timestamps",
+        )
+        sp.add_argument(
+            "--posixmeta",
+            action="store_true",
+            help="Linux/Unix: store uid/gid/mode/atime/mtime/ctime (+links)",
+        )
+        sp.add_argument(
+            "--xattrs", action="store_true", help="Store extended attributes (xattrs)"
+        )
+        sp.add_argument(
+            "--acl", action="store_true", help="Store POSIX ACLs via getfacl/setfacl"
+        )
+        sp.add_argument(
+            "--selinux", action="store_true", help="Store SELinux context (if present)"
+        )
+        sp.add_argument(
+            "--sparse",
+            action="store_true",
+            help="Detect & restore sparse holes (Linux only)",
+        )
+
     # --- Create ---
     ap_c = sub.add_parser("c", help="Create archive")
     ap_c.add_argument("output", help="Archive filename to create (.vfa)")
@@ -1272,13 +1397,7 @@ def build_argparser():
     )
     ap_c.add_argument("--format", choices=["vfa1", "vfa2"], default="vfa1",
                       help="Container format (default vfa1; vfa2 is the new chunked format, see VFA2.md)")
-    ap_c.add_argument("--no-dedup", action="store_true", dest="no_dedup",
-                      help="VFA2: do not deduplicate repeated content across chunks")
-    ap_c.add_argument("--filter", default="auto",
-                      help="VFA2: filter per chunk: auto (default; classifier, reasons kept in the index) | none | delta:N | "
-                           "shuffle:K | bitshuffle:K | bcj-x86 | bcj-arm64")
-    ap_c.add_argument("--chunk-exp", type=int, default=26, dest="chunk_exp",
-                      help="VFA2: chunk size as power of two (default 2^26 = 64 MiB, max 2^30)")
+    add_v2_options(ap_c)
     ap_c.add_argument(
         "--level",
         type=int,
@@ -1315,31 +1434,7 @@ def build_argparser():
         default="none",
         help="Order solid stream by grouping (ext groups similar files together)",
     )
-    # Windows / POSIX meta
-    ap_c.add_argument(
-        "--winmeta",
-        action="store_true",
-        help="Windows: store attributes/ACL/ADS/timestamps",
-    )
-    ap_c.add_argument(
-        "--posixmeta",
-        action="store_true",
-        help="Linux/Unix: store uid/gid/mode/atime/mtime/ctime (+links)",
-    )
-    ap_c.add_argument(
-        "--xattrs", action="store_true", help="Store extended attributes (xattrs)"
-    )
-    ap_c.add_argument(
-        "--acl", action="store_true", help="Store POSIX ACLs via getfacl/setfacl"
-    )
-    ap_c.add_argument(
-        "--selinux", action="store_true", help="Store SELinux context (if present)"
-    )
-    ap_c.add_argument(
-        "--sparse",
-        action="store_true",
-        help="Detect & restore sparse holes (Linux only)",
-    )
+    add_meta_options(ap_c)
     # KDF tuning
     ap_c.add_argument(
         "--kdf-time", type=int, default=3, help="Argon2id: time cost (iterations)"
@@ -1356,18 +1451,24 @@ def build_argparser():
     ap_c.add_argument("--scrypt-p", type=int, default=1, help="scrypt: P parameter")
 
     # --- Append ---
-    ap_a = sub.add_parser("a", help="Append files to archive (non-solid only)")
+    ap_a = sub.add_parser("a", help="Append files to archive (VFA2: an added path replaces the archive's entry of that path)")
     ap_a.add_argument("archive")
     ap_a.add_argument("inputs", nargs="+")
     ap_a.add_argument(
         "--method",
         default=None,
-        choices=list(NAME_TO_METHOD.keys()),
-        help="Override compression method",
+        choices=list(NAME_TO_METHOD.keys()) + ["stored", "tans", "lz", "cm"],
+        help="Override compression method (VFA2: lz by default, whatever the archive used so far)",
     )
     ap_a.add_argument(
         "--level", type=int, default=None, help="Override compression level"
     )
+    add_v2_options(ap_a)
+    ap_a.add_argument("--solid", action="store_true", help="VFA2: pack the added files together into shared chunks")
+    ap_a.add_argument("--solid-by", choices=["none", "ext"], default="none", help="VFA2: order the added files (with --solid)")
+    ap_a.add_argument("--threads", type=int, default=0, help="VFA2: worker threads (0=auto)")
+    ap_a.add_argument("--max-ram-mib", type=int, default=0, help="VFA2: compression worker RAM budget (MiB, 0=auto/1 GiB)")
+    add_meta_options(ap_a)
     ap_a.add_argument(
         "--password", action="store_true", help="Prompt for password if encrypted"
     )

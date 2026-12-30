@@ -725,6 +725,136 @@ def t2_paths(work):
         except Exception as e:
             check(f"vfa2 refuse: {label}", False, f"crashed: {e!r}")
 
+def t2_append(work, corpus):
+    """`vfa a` on VFA2: old chunks stay byte for byte, replaced paths, reuse of unchanged data, and an original that
+    survives every failure."""
+    import vfa as V, vfa2 as V2
+    extra = work / "v2extra"; shutil.rmtree(extra, ignore_errors=True); (extra / "more/sub").mkdir(parents=True); (extra / "more/void").mkdir()
+    (extra / "more/a.txt").write_text("appended\n"); (extra / "more/b.bin").write_bytes(random.Random(5).randbytes(70_000))
+    (extra / "more/sub/c.txt").write_text("text " * 50_000); (extra / "more/empty").write_bytes(b"")
+    env = {"VFA_TEST_PW": "pw"}; pw = ["--password-env", "VFA_TEST_PW"]
+    kdf = ["--kdf-mem-kib", "8192", "--kdf-time", "1", "--kdf-parallel", "1"]
+    leftovers = lambda: [p.name for p in work.glob("*.tmp")]
+    def entries(arc, password=None):
+        with vx.open_container(str(arc)) as c:
+            c.unlock(password); return {vx._norm(e["path"]): e for e in c.entries}, list(c.chunks), c.index_off, len(c.entries), c.routing()
+
+    for solid in (False, True):
+        for enc in (False, True):
+            tag = f"{'solid' if solid else 'non-solid'}{' encrypted' if enc else ''}"
+            arc = work / f"v2app_{solid}_{enc}.vfa"; pwf = pw if enc else []; sf = ["--solid"] if solid else []
+            vfa("c", arc, corpus.name, "--format", "vfa2", *pwf, *kdf, *sf, cwd=corpus.parent, env=env)
+            _, ch0, end0, n0, _ = entries(arc, "pw" if enc else None); before = arc.read_bytes()[:end0]
+            r1 = vfa("a", arc, "more", *pwf, *sf, cwd=extra, env=env)
+            stage = work / "v2extra2"; shutil.rmtree(stage, ignore_errors=True); (stage / "more").mkdir(parents=True)
+            (stage / "more/a.txt").write_text("a newer version\n")
+            r2 = vfa("a", arc, "more/a.txt", *pwf, *sf, cwd=stage, env=env)
+            out = work / "v2app_out"; shutil.rmtree(out, ignore_errors=True)
+            r = vfa("x", arc, "-o", out, *pwf, env=env)
+            want = tree(extra / "more"); want["a.txt"] = hashlib.sha256((stage / "more/a.txt").read_bytes()).hexdigest()
+            check(f"vfa2 append twice + full round-trip, replaced file is the new one ({tag})",
+                  not (r1.returncode or r2.returncode or r.returncode) and same_tree(corpus, out / corpus.name)[0]
+                  and tree(out / "more") == want and "duplicate" not in r.stderr, r1.stderr[-200:] + r2.stderr[-200:] + r.stderr[-200:])
+            _, ch1, _, n1, routing = entries(arc, "pw" if enc else None)
+            check(f"vfa2 append: existing header and chunks unchanged, one entry per path ({tag})",
+                  arc.read_bytes()[:end0] == before and ch1[:len(ch0)] == ch0 and n1 == n0 + 7, f"{n0} -> {n1}")
+            check(f"vfa2 append: ROUTING covers old and new chunks ({tag})", sorted(c["chunk"] for c in routing) == list(range(len(ch1))))
+            check(f"vfa2 append: archive tests OK, no temporary file left ({tag})",
+                  vfa("t", arc, *pwf, env=env).returncode == 0 and not leftovers(), str(leftovers()))
+            if enc:
+                data = arc.read_bytes()
+                r = vfa("a", arc, "more", *pw, cwd=extra, env={"VFA_TEST_PW": "wrong"}, expect=None)
+                check(f"vfa2 append with the wrong password: exit 5, archive untouched ({tag})", r.returncode == 5 and arc.read_bytes() == data)
+                nonces = set()
+                with vx.open_container(str(arc)) as c:
+                    c.unlock("pw")
+                    for off, *_ in c.chunks: nonces.add(c._read_frame_header(off, V2.CHUNK_MAGIC, "x")["nonce"])
+                check(f"vfa2 append: every chunk nonce is distinct ({tag})", len(nonces) == len(ch1))
+
+    # appending the same tree again stores no data: unchanged files are found by size + CRC32 and compared
+    arc = work / "v2app_False_False.vfa"; _, ch0, _, n0, _ = entries(arc)
+    r = vfa("a", arc, corpus.name, cwd=corpus.parent); _, ch1, _, n1, _ = entries(arc)
+    ok, why = extract_cmp(arc, corpus, work)
+    check("vfa2 append of unchanged files adds no chunk and no entry", r.returncode == 0 and ch1 == ch0 and n1 == n0 and ok, f"{len(ch0)}->{len(ch1)} {n0}->{n1} {why}")
+
+    # mixed coders, and thread count does not change the bytes
+    base = work / "v2app_mix.vfa"; vfa("c", base, "more", "--format", "vfa2", "--method", "stored", cwd=extra)
+    got = []
+    for t in ("1", "4"):
+        q = work / f"v2app_mix{t}.vfa"; shutil.copyfile(base, q)
+        for m in ("cm", "tans"):
+            vfa("a", q, corpus.name + ("/data.csv" if m == "cm" else "/utf8.txt"), "--method", m, "--chunk-exp", "18", "--threads", t, cwd=corpus.parent)
+        got.append(q.read_bytes())
+    e, ch, _, _, _ = entries(q); out = work / "v2app_mix_out"; shutil.rmtree(out, ignore_errors=True); open_extract(q, out)
+    check("vfa2 append: stored + vulp-cm + vulp-tans chunks in one archive round-trip", {0, 1, 2} <= {c[3] for c in ch}
+          and all((out / corpus.name / f).read_bytes() == (corpus / f).read_bytes() for f in ("data.csv", "utf8.txt")) and same_tree(extra / "more", out / "more")[0])
+    check("vfa2 append determinism: --threads 1 and 4 write identical archives", got[0] == got[1])
+
+    # library level: a hardlink to a replaced file keeps the old content; a chunk with a coder this version lacks is carried over
+    def link(w):
+        w.add_link("z/l", True, meta=b'{"hardlink_to": "z/a", "k": 1}'); w.add_link("z/m", True, meta=b'{"hardlink_to": "z/b"}')
+    p = work / "v2app_lib.vfa"
+    V2.CODERS[99] = V2.Codec(99, "future", lambda raw, level=0: (b"", raw[:-1]), lambda *a: b"")
+    try:
+        with open(p, "wb") as f:
+            w = V2.Writer2(f, coder=0); w.add_file("z/a", 0o644, 0, b"old a"); w.add_file("z/b", 0o644, 0, b"old b"); link(w)
+            w.coder = 99; w.filt = (0, b""); w.add_file("z/future", 0o644, 0, b"from the future"); w.close()
+    finally: del V2.CODERS[99]
+    q = work / "v2app_lib2.vfa"
+    with vx.open_container(str(p)) as c, open(q, "wb") as f:
+        c.unlock(None); w = V2.Writer2(f, base=c); w.add_file("z/a", 0o644, 0, b"new a"); w.add_file("z/n", 0o644, 0, b"from the future"); w.close()
+    with vx.open_container(str(q)) as c:
+        c.unlock(None); e = {x["path"]: x for x in c.entries}; data = lambda k: b"".join(bytes(b) for b in c.iter_entry(e[k]))
+        check("vfa2 append: a hardlink to a replaced file becomes a file with the old content",
+              e["z/l"]["entry_type"] == vx.ET_FILE and data("z/l") == b"old a" and json.loads(e["z/l"]["meta"]) == {"k": 1}
+              and data("z/a") == b"new a" and e["z/m"]["entry_type"] == vx.ET_HARDLINK)
+        check("vfa2 append: a chunk with an unknown coder is carried over, still refused by name", c.chunks[2][3] == 99 and data("z/n") == b"from the future"
+              and "coder id 99" in _err(lambda: data("z/future")))
+
+    # refusals: non-zero exit, archive byte-identical, nothing left behind
+    def refused(name, arc, *argv, cwd=extra, want="", env=None):
+        data = pathlib.Path(arc).read_bytes(); r = vfa("a", arc, *argv, cwd=cwd, env=env, expect=None)
+        check(f"vfa2 append refuses {name}", r.returncode != 0 and want in r.stderr and "Traceback" not in r.stderr
+              and pathlib.Path(arc).read_bytes() == data and not leftovers(), f"exit {r.returncode} {r.stderr[-300:]}")
+    b = bytearray(base.read_bytes()); b[V2.HEADER_SIZE + V2.FRAME_SIZE + 3] ^= 1; bad = work / "v2app_bad.vfa"; bad.write_bytes(b)
+    refused("a corrupted archive", bad, "more", want="integrity check FAILED")
+    sfx = work / "v2app_sfx.exe"; sfx.write_bytes(b"MZ" + bytes(5000) + base.read_bytes()); refused("an SFX", sfx, "more", want="plain .vfa")
+    refused("a password on an unencrypted archive", base, "more", *pw, env=env, want="not encrypted")
+    refused("a VFA1 method", base, "more", "--method", "zstd", want="VFA1 method")
+    refused("a path outside the tree", base, "../v2extra/more", want="traversal")
+    clash = work / "v2clash"; shutil.rmtree(clash, ignore_errors=True); clash.mkdir(); (clash / "more").write_text("file")
+    refused("a file where the archive has a directory", base, "more", cwd=clash, want="both a file and a directory")
+    refused("an unknown optional feature", _opt_bit(work / "v2app_opt.vfa"), "more", want="optional features 0x2")
+    refused("unknown header fields", build2(work / "v2app_hdr.vfa", [("z/a", b"x")], header_extra=b"new!"), "more", want="header fields")
+    refused("an unknown (non-critical) index record", build2(work / "v2app_rec.vfa", [("z/a", b"x")], records=[(77, 0, b"?")]), "more", want="index data")
+    v1 = work / "v1app_opts.vfa"; vfa("c", v1, "more", cwd=extra)
+    refused("VFA2 options on a VFA1 archive", v1, "more", "--solid", want="--solid"); refused("a VFA2 coder on a VFA1 archive", v1, "more", "--method", "cm", want="VFA2 coder")
+
+    # failures half-way: an exception while adding, a process that dies before the end, a replace that is denied
+    data = base.read_bytes()
+    run = lambda patch: subprocess.run([PY, "-c", "import os, sys; sys.path.insert(0, sys.argv[1]); import vfa, vfa2\n" + patch
+                                        + "\nvfa.main(['a', sys.argv[2], 'more'])", str(HERE), str(base)], capture_output=True, text=True, cwd=extra)
+    r = run("def boom(*a, **k): raise OSError(28, 'No space left on device')\nvfa2.Writer2.close = boom")
+    check("vfa2 append: a write error leaves the archive as it was and no temporary file", r.returncode != 0 and "No space" in r.stderr and base.read_bytes() == data and not leftovers())
+    r = run("def boom(*a): raise PermissionError(13, 'in use')\nos.replace = boom")
+    check("vfa2 append: a denied replace leaves the archive as it was and no temporary file", r.returncode != 0 and "Cannot replace" in r.stderr and base.read_bytes() == data and not leftovers(), r.stderr[-300:])
+    r = run("orig = vfa2.Writer2.close\ndef touch(w, *a):\n    orig(w, *a); os.utime(sys.argv[2], (1, 1))\nvfa2.Writer2.close = touch")
+    check("vfa2 append: an archive changed meanwhile is not overwritten", r.returncode != 0 and "changed by another program" in r.stderr and base.read_bytes() == data and not leftovers(), r.stderr[-300:])
+    r = run("vfa2.Writer2.close = lambda *a: os._exit(9)")
+    check("vfa2 append: a process killed half-way leaves the archive as it was", r.returncode == 9 and base.read_bytes() == data and vfa("t", base).returncode == 0)
+    for p in work.glob("*.tmp"): p.unlink()
+
+def _err(fn) -> str:
+    try: fn(); return ""
+    except vx.VFAError as e: return str(e)
+
+def _opt_bit(path):
+    """An archive whose header sets optional feature bit 1, with every checksum valid."""
+    import vfa2 as V2
+    b = bytearray(build2(path, [("z/a", b"x")]).read_bytes()); struct.pack_into("<I", b, 14, 2)
+    struct.pack_into("<I", b, V2.HDR.size, V2.crc32(bytes(b[:V2.HDR.size]))); path.write_bytes(refoot2(b))
+    return path
+
 def t2_determinism(work, corpus):
     for flags in ([], ["--solid", "--chunk-exp", "16"]):
         a1, a2 = work / "d2a.vfa", work / "d2b.vfa"
@@ -1084,7 +1214,7 @@ def t2_native(work, corpus):
                                                 "_seg_apply", "_tans_encode", "_tans_decode", "_filter_codec", "_stored_encode",
                                                 "_stored_decode", "_flush", "chunk_data", "filter_label", "parse_filter",
                                                 "_lz_encode", "_lz_decode", "_cm_encode", "_cm_decode", "cm_bits",
-                                                "_code_hints", "_segment", "_reference",
+                                                "_code_hints", "_segment", "_reference", "_resume", "_in_base", "_drop_replaced",
                                                 "_append", "add_file"}}
     hits = []
     for fname, funcs in targets.items():
@@ -1604,7 +1734,8 @@ def main():
                  ("signed", lambda c: t_signed(work, c, "vfa1")), ("fuzz", lambda c: t_fuzz(work, n, a.quick)),
                  ("big", lambda c: t_big(work, "vfa1"))],
         "vfa2": [("roundtrip", lambda c: t2_roundtrip(work, c)), ("sample", lambda c: t2_sample(work)),
-                 ("encrypt", lambda c: t2_encrypt(work, c)), ("ra", lambda c: t2_random_access(work)),
+                 ("encrypt", lambda c: t2_encrypt(work, c)), ("append", lambda c: t2_append(work, c)),
+                 ("ra", lambda c: t2_random_access(work)),
                  ("refuse", lambda c: t2_refuse(work)), ("paths", lambda c: t2_paths(work)),
                  ("determinism", lambda c: t2_determinism(work, c)), ("sfx", lambda c: t2_sfx(work, c)),
                  ("signed", lambda c: t_signed(work, c, "vfa2")), ("codec", lambda c: t2_codec(work, c)),

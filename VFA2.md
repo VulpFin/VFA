@@ -14,6 +14,7 @@ lacks. Dedup needs no reader support at all; it is expressed with ordinary index
 - `vfa_extract.open_container()` picks VFA1 or VFA2 from the end magic. `vfa x/l/t`, `sfx_stub.py`,
   `sfi_stub.py` and `vfa_viewer.py` all go through it.
 - `vfa c --format vfa2` writes VFA2.
+- `vfa a` appends to a VFA2 archive (see *Appending*).
 - `test_vfa.py --format vfa2` is the correctness harness.
 
 All integers are little-endian. "CRC32" means the zlib/IEEE CRC-32.
@@ -378,7 +379,41 @@ test harness requires the two to agree bit for bit. In outline:
 - **Memory** (measured, Linux, see BENCHMARKS.md): peak RSS is bounded by the chunk size, not the file size. With
   64 MiB chunks, about 250 MiB to create and about 205 MiB to extract, from 256 MiB inputs to 1 GiB, and the same
   shape at 4 GiB.
-- Not yet: **append** (the format allows it; `vfa a` refuses VFA2 for now).
+
+## Appending
+
+Appending needs no format change: any reader that opens the original opens the result. The appended archive is
+
+```
+[header, as it was][old chunk frames, as they were][new chunk frames][new index frame][new footer]
+```
+
+- The header and the old frames are kept byte for byte, so `spec_version` still names the revision that *created* the
+  archive. Chunk numbers do not change, so old extents stay valid. Only the index and the footer are replaced.
+- **Encrypted archives** are extended with the same password, salt and keys; every new frame gets its own random nonce.
+  Append can neither add encryption to an archive nor remove it.
+- **What a writer must refuse.** A reader ignores optional things it does not know. A writer must not, because they may
+  describe the bytes it is about to change. An unknown optional feature bit, header field, digest kind or index record
+  (critical or not) therefore stops an append. Chunks whose coder or filter is unknown are fine: they are only carried over.
+
+What `vfa a` (`Writer2(base=...)`) does:
+
+- **The original is never edited in place.** The new archive is written to `NAME.vfa.*.tmp` in the same folder, flushed
+  to disk, and then takes the original's place in one step. If anything fails or is interrupted before that, the
+  original is unchanged; only a killed process or a power cut leaves the `.tmp` file behind, and it can be deleted. The
+  price is free space for a second copy, and copying the old chunks.
+- The old archive's SHA-256 digest is checked during the copy. A mismatch stops the append.
+- **An added path replaces** the old entry of exactly that path, so an archive never collects duplicates. The replaced data
+  is no longer listed or extracted, but its bytes **stay in the old chunks**: append never frees space and is not a way
+  to erase a file. A hardlink to a replaced file becomes a file of its own that keeps the old content.
+- **Unchanged data is reused** (unless `--no-dedup` or encrypted): a new chunk with the size and CRC32 of an old one is
+  compared with it after decoding, and not stored again if equal. So appending a folder again to a non-solid archive
+  stores only the files that changed. Finer dedup (content-defined segments) works among the added files only, since
+  the old archive's segment fingerprints are not stored.
+- The compression options are those of `vfa c`, with the same defaults; they apply to the new chunks only. The
+  archive does not record the options it was created with, so an archive made with `--method cm` needs it again here.
+- Refused: SFX/SFI and signed executables (append to the plain `.vfa` and pack again), and additions that would make
+  the archive unextractable (unsafe paths, or a path that is both a file and a directory).
 
 ## What the checks do and do not protect against
 
@@ -480,7 +515,7 @@ test harness requires the two to agree bit for bit. In outline:
   it stays reserved.
 - **Small or sparse blocks fall back to RAW:** the TANS frequency table is stored densely up to the highest symbol
   present (≤ 256 entries, 1–2 bytes each), about 0.2% of a 128 KiB block.
-- **No append yet.**
+- **Append rewrites the file** (see *Appending*) and never reclaims the space of replaced files.
 - The container code (framing, index, CRCs) is Python; the codecs are C. Without the `_vulp` extension VFA2
   decodes with `vulp_ref.py`, correctly but at roughly 1 MB/s (vulp-cm: a few KB/s).
 - **Path/metadata rules are VFA1's:** see VFA1.md, "Reader guarantees", items 5–7.
