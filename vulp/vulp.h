@@ -12,8 +12,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define VULP_VERSION 6               /* bump when the API grows or encoder output changes (2: vulp-lz, cdc;
-                                        3: optimal parser at levels 7-9; 4: vulp-cm; 5: vulp-stl; 6: vulp-obj) */
+#define VULP_VERSION 7               /* bump when the API grows or encoder output changes (2: vulp-lz, cdc;
+                                        3: optimal parser at levels 7-9; 4: vulp-cm; 5: vulp-stl; 6: vulp-obj;
+                                        7: vulp-3mf) */
 
 #define VULP_OK          0
 #define VULP_E_CORRUPT  -1           /* the encoded data is invalid; never "best effort" output */
@@ -82,14 +83,22 @@ int vulp_stl_probe(const uint8_t *rec, size_t nt);         /* encoder: best dec 
 int vulp_stl_encode(const uint8_t *in, size_t n, int dec, size_t prefix, size_t nt, uint8_t *out, size_t cap, size_t *out_len);
 int vulp_stl_decode(const uint8_t *in, size_t in_len, int dec, size_t prefix, size_t nt, uint8_t *out, size_t n);
 
-/* OBJ ("vulp-obj", coder 5): Wavefront OBJ text (vulp_obj.c). The payload describes itself. The encoder takes any bytes
+/* OBJ ("vulp-obj", coder 5): Wavefront OBJ text (vulp_obj.c). The payload describes itself. syntax: 0 OBJ, 1 the
+ * XML of a 3MF model (for vulp-3mf). The encoder takes any bytes
  * and returns VULP_E_SPACE for what it cannot or should not code. Memory: at most 48 MiB of tables, plus at most 12
  * bytes per byte of text (3 or 4 for ordinary files). The payload must be used up exactly. */
 #define VULP_OBJ_MODEL      1
 #define VULP_OBJ_MAXCORNERS 255
 #define VULP_OBJ_MAXRAW     ((size_t)1 << 28)
-int vulp_obj_encode(const uint8_t *in, size_t n, uint8_t *out, size_t cap, size_t *out_len);
+int vulp_obj_encode(const uint8_t *in, size_t n, int syntax, uint8_t *out, size_t cap, size_t *out_len);
 int vulp_obj_decode(const uint8_t *in, size_t in_len, uint8_t *out, size_t n);
+
+/* Deflate the way another program did (vulp_zip.c), for data that came out of a zip. method: 0x01..0x09 zlib with memory
+ * level 8, 0x11..0x19 with 9, 0x22..0x2a miniz. vulp_deflate_find (encoder): the method that turns in into want, 0 if
+ * none does. */
+#define VULP_ZIP_MAXRAW     ((size_t)1 << 28)
+int vulp_deflate(const uint8_t *in, size_t n, int method, uint8_t *out, size_t cap, size_t *out_len);
+int vulp_deflate_find(const uint8_t *in, size_t n, const uint8_t *want, size_t want_len);
 
 /* Content-defined chunking (gear rolling hash) for the writer's cross-chunk dedup. Writes segment END offsets to
  * cuts (at most max_cuts) and returns how many; the last cut is always n (for n > 0). Encoder only. */

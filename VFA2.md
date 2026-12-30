@@ -1,12 +1,12 @@
-# VFA2 container format: spec revision 6
+# VFA2 container format: spec revision 7
 
 VFA2 is VFA's chunked container. Revision 1 (M1) defined the container with the single coder `stored`. Revision 2
 (M3) added the `vulp-tans` coder, four filters, the `segmented` filter and the ROUTING record. Revision 3 (M4) adds
 the `vulp-lz` coder (LZ77 with a local and a long-range match finder, tANS-coded streams) and, in the writer,
 content-defined dedup across chunks. Revision 4 (M5) adds the `vulp-cm` coder (bit-wise context mixing), an opt-in
 maximum-compression tier that decodes about 100× slower than vulp-lz. Revision 5 adds the `vulp-stl` coder for
-binary STL models. **Revision 6 adds the `vulp-obj` coder for OBJ models.** The container itself is unchanged since
-revision 1: an older reader opens a newer archive and refuses, by name, exactly the chunks whose coder or filter it
+binary STL models. Revision 6 adds the `vulp-obj` coder for OBJ models. **Revision 7 adds the `vulp-3mf` coder
+for 3MF models.** The container itself is unchanged since revision 1: an older reader opens a newer archive and refuses, by name, exactly the chunks whose coder or filter it
 lacks. Dedup needs no reader support at all; it is expressed with ordinary index extents.
 
 - `vfa2.py` implements it: `Writer2` for writing, `Archive2` for reading. The codecs are C (`vulp/vulp.c`, built by
@@ -99,6 +99,7 @@ Decoding a chunk: decrypt (if encrypted) → coder decode → inverse filter →
 | 3 | vulp-lz | none | M4: see *vulp-lz*. The writer's default. |
 | 4 | vulp-stl | u8 model (1), u8 decimals (0..5), u8 prefix, u32 triangles | Revision 5: see *vulp-stl*. Used with `--method cm` or `--stl on` |
 | 5 | vulp-obj | u8 model (1) | Revision 6: see *vulp-obj*. Used with `--method cm` or `--obj on` |
+| 6 | vulp-3mf | u8 model (1) | Revision 7: see *vulp-3mf*. Used with `--method cm` or `--3mf on` |
 
 **Filters** (all size-preserving bijections in this revision: filtered size = `raw_size`):
 
@@ -396,7 +397,7 @@ flush bytes; it must be used up exactly).
 |---|---|---|
 | 0 | u32 lines | at most `raw_size`. A line ends with its `\n`; the last one may lack it. |
 | 4 | u8 flags | bit 0: no two vertices are equal. Bit 1: normals are not unit vectors. Others 0. |
-| 5 | u8 | 0 |
+| 5 | u8 syntax | 0 in a chunk with coder 5. 1 inside vulp-3mf, see there. |
 | 6 | 4 × number format | positions, texture coordinates, normals, further numbers on `v` lines (colours, w) |
 
 A number format is u8 kind, u8 decimals, u8 zeros, u8 style, u8 numbers per line (at most 8; 3 for positions and normals):
@@ -434,6 +435,57 @@ of a vertex stop after 64 steps, so no input makes decoding slow.
 **Cost:** about 10–14 MB/s of text in both directions. Memory: up to 48 MiB of tables, plus at most 12 bytes per byte of
 text (about 5 for an ordinary model).
 
+### vulp-3mf (coder 6)
+
+For a chunk that holds one whole 3MF file. A 3MF file is a ZIP whose biggest members are XML text with the mesh. Deflated
+data cannot be compressed again, so this coder keeps the *unpacked* members, and the reader deflates them again. That
+gives the same bytes only if it takes every decision that the original program took, so the two compressors that 3MF
+files are usually made with are part of this format, with their behaviour frozen.
+
+**Params:** u8 model = 1, described here. A reader refuses any other model by number, and any other length. `raw_size`
+must be at most 2^28. The writer uses filter 0 with this coder.
+
+**Payload:**
+
+| field | rule |
+|---|---|
+| u32 parts, u32 size of R, u32 size of T | sizes unpacked; R + T at most 2^28, and at most 16 × `raw_size` + 65,536 |
+| parts × { u8 method, u32 size, u32 output size } | see below |
+| stream R | ZIP headers, members kept as they are, other unpacked members |
+| stream T | unpacked `.model` members: the model text |
+
+A stream is u8 coder, u8 params length, u32 coded length, the params and the coded bytes. The coder is 0, 2 or 3 with
+params as in a chunk, or, for T only, 5 with params `01` and syntax 1. Nothing may follow stream T.
+
+The chunk is the output of the parts, one after the other. Each part takes the next `size` bytes (at least 1) of R, or
+of T if bit 7 of its method is set. All of R and T must be used, and the output sizes must add up to `raw_size`. The low 7 bits
+of the method:
+
+| method | output |
+|---|---|
+| 0 | the bytes themselves; output size = size, bit 7 clear |
+| 0x01..0x09 | raw deflate data as zlib writes it at that level, with memLevel 8 |
+| 0x11..0x19 | the same with memLevel 9 |
+| 0x22..0x2a | raw deflate data as miniz 2.1.0 writes it at level 2..10 |
+
+"As zlib writes it" means version 1.2.11 or 1.3 with a 32 KiB window, the default strategy, and all input in one stream
+that is finished once, without flushes. The normative definition is `vulp/vulp_zip.c`; `vulp_ref.py` has a second one.
+Linking against zlib instead is not enough: distributions ship variants that write other bytes. A deflate part has an
+output size of at least 64. If the deflate data does not have exactly the output size, the chunk is damaged.
+
+**The model text (vulp-obj, syntax 1).** The payload of vulp-obj holds the text of the 3MF model part. Everything is as
+described for OBJ, except:
+- A line ends after `\n`, or after a `>` that no line end follows. (Only the encoder depends on this.)
+- The templates with numbers are those that begin, after white space, with `<vertex ` or `<triangle `. They hold exactly
+  three bytes 1, each directly between two `"`, and no byte 2. They count as a `v` line with three numbers and as an
+  `f` line with three corners that name positions only.
+- Indices count from 0, and start again in every mesh of the file: from the first vertex after a triangle. An index
+  below that vertex is refused.
+
+**Cost:** about 1 MB of 3MF per second to pack and 1.6 to unpack, which is about 10 MB/s of model text. Memory: that of
+vulp-obj for the model text, plus the two streams. A reader can only bound them by the rule above: 3 × the largest R + T, plus
+48 MiB + 12 bytes per byte of it.
+
 ## Writer behaviour (vfa.py / Writer2)
 
 - **Non-solid** (default): each file starts a new chunk; files larger than the chunk size are split.
@@ -470,6 +522,11 @@ text (about 5 for an ordinary model).
   files do better together) and at most 64 MiB or the chunk size, because it cannot be cut. Other files are coded as
   before. vulp-obj is kept if it writes at least 1% less than vulp-lz. With `--method cm`, vulp-cm is kept instead where
   it writes at least 1% less than vulp-obj, which happens with files of few faces or odd numbers.
+- **`--3mf auto|on|off`** decides about vulp-3mf in the same way. A file counts as 3MF if its name ends in `.3mf` and it
+  starts with `PK\x03\x04`; the size limits are those of `--obj`. Members are found through the ZIP's central directory;
+  whatever is odd there is kept as plain bytes. A deflated member of 64 bytes or more is unpacked if one of the methods
+  of vulp-3mf gives back exactly its bytes. Members named `*.model` go to the model text. Both streams are also coded with
+  the ordinary coder, and vulp-3mf is kept by the same rule as vulp-obj.
 - **Filter:** `--filter auto` (default) or a forced filter (`none`, `delta:N`, `shuffle:K`, `bitshuffle:K`,
   `bcj-x86`, `bcj-arm64`). Auto routing:
   1. The chunk is cut into *units* at file boundaries: a file piece of 256 KiB or more is its own unit (split at
@@ -614,7 +671,7 @@ What `vfa a` (`Writer2(base=...)`) does:
 | `10e–111` | footer CRC32 |
 | `112–116` | `/VFA2` |
 
-## Known limits of revision 6
+## Known limits of revision 7
 
 - **vulp-lz is a zstd-class coder, not an LZMA-class one.** Its sequences are tANS-coded per stream with no context
   modelling, so on text it stays a few percent behind xz -9e (see BENCHMARKS.md). `--method cm` closes that gap
@@ -622,8 +679,10 @@ What `vfa a` (`Writer2(base=...)`) does:
 - **vulp-cm decodes as slowly as it encodes**, and needs as much memory (55 MiB at the default table size,
   220 MiB at `--level 7`+). It never helps already-compressed data (installers, media), which the writer then keeps
   on vulp-lz.
-- **vulp-stl covers binary STL and vulp-obj covers OBJ only.** Other 3D formats (text STL, 3MF, FBX, GLB) use the ordinary
-  coders.
+- **vulp-stl covers binary STL, vulp-obj OBJ and vulp-3mf 3MF only.** Other 3D formats (text STL, FBX, GLB) use the
+  ordinary coders.
+- **vulp-3mf helps only with ZIP members that it can make again**, those written by zlib or miniz at the usual settings.
+  Members written by other compressors (.NET, 7-Zip, zlib-ng) stay as they are in the file.
 - **vulp-obj gains little on numbers with 16 or 17 digits** that are not f32 values: it stores them as text.
 - **The `text` filter (id 5) is not implemented.** vulp-cm's word and column models cover what it was meant to do;
   it stays reserved.
@@ -631,5 +690,5 @@ What `vfa a` (`Writer2(base=...)`) does:
   present (≤ 256 entries, 1–2 bytes each), about 0.2% of a 128 KiB block.
 - **Append rewrites the file** (see *Appending*) and never reclaims the space of replaced files.
 - The container code (framing, index, CRCs) is Python; the codecs are C. Without the `_vulp` extension VFA2
-  decodes with `vulp_ref.py`, correctly but at roughly 1 MB/s (vulp-cm: a few KB/s; vulp-stl and vulp-obj: about 20 KB/s).
+  decodes with `vulp_ref.py`, correctly but at roughly 1 MB/s (vulp-cm: a few KB/s; vulp-stl, vulp-obj and vulp-3mf: about 20 KB/s).
 - **Path/metadata rules are VFA1's:** see VFA1.md, "Reader guarantees", items 5–7.
