@@ -27,7 +27,7 @@ This roadmap tracks the progress of the **Vulpfin File Archive (VFA)** project â
 ## Power-User Features (Next Steps)
 - [ ] Recovery records / parity blocks (like RAR repair)
 - [ ] Checksums per file in TOC (SHA-256)
-- [ ] Multithreaded extraction (parallel block decode)
+- [x] Multithreaded extraction (parallel block decode)
 - [ ] Streaming mode (stdin/stdout support)
 - [ ] File preview (`cat`/`dump` a single file without full extraction)
 - [ ] GUI frontend (drag & drop interface)

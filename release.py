@@ -424,8 +424,10 @@ def assemble(out=OUT, commit=None):
         with open(f, "rb") as fh:
             for b in iter(lambda: fh.read(1 << 20), b""): h.update(b)
         return h.hexdigest()
-    sums = [f"{sha(f)}  {f.parent.name}/{f.name}" for d in (gh, pp) for f in sorted(d.iterdir()) if f.is_file()]
-    (up / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")
+    # Names as a downloader has them (release assets have no folder), and LF even on Windows: sha256sum -c takes a CR
+    # as part of the file name. Same layout as inside the -all.zip.
+    sums = [f"{sha(f)}  {pre}{f.name}" for d, pre in ((gh, ""), (pp, "pypi/")) for f in sorted(d.iterdir()) if f.is_file()]
+    (up / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8", newline="\n")
 
     log(f"{up} assembled:")
     for d in (gh, pp):
