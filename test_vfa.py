@@ -824,6 +824,17 @@ def t2_append(work, corpus):
     refused("a path outside the tree", base, "../v2extra/more", want="traversal")
     clash = work / "v2clash"; shutil.rmtree(clash, ignore_errors=True); clash.mkdir(); (clash / "more").write_text("file")
     refused("a file where the archive has a directory", base, "more", cwd=clash, want="both a file and a directory")
+    # names that differ only in case are one path on some volumes: refuse exactly where extraction would
+    for name, had, add in (("a directory", [("z/foo", b"x")], "FOO/a"), ("an empty directory", [("z/foo", b"x")], "FOO/"), ("a file", [("z/foo/a", b"x")], "FOO")):
+        q = build2(work / "v2app_case.vfa", had); cased = work / "v2cased"; shutil.rmtree(cased, ignore_errors=True)
+        t = cased / "z" / add; (t if add.endswith("/") else t.parent).mkdir(parents=True)
+        if not add.endswith("/"): t.write_text("new")
+        if vx._case_insensitive(str(work)): refused(f"{name} that differs only in case from an archived path of the other kind", q, "z", cwd=cased, want="both a file and a directory")
+        else:
+            r = vfa("a", q, "z", cwd=cased); out = work / "v2cased_out"; shutil.rmtree(out, ignore_errors=True); open_extract(q, out)
+            check(f"vfa2 append: {name} that differs only in case is a different path here", r.returncode == 0 and (out / "z" / add).exists() and (out / had[0][0]).exists())
+    q = build2(work / "v2app_oldclash.vfa", [("z/foo", b"x"), ("z/foo/a", b"y")])
+    check("vfa2 append: a clash the archive already had does not block other additions", vfa("a", q, "more", cwd=extra).returncode == 0)
     refused("an unknown optional feature", _opt_bit(work / "v2app_opt.vfa"), "more", want="optional features 0x2")
     refused("unknown header fields", build2(work / "v2app_hdr.vfa", [("z/a", b"x")], header_extra=b"new!"), "more", want="header fields")
     refused("an unknown (non-critical) index record", build2(work / "v2app_rec.vfa", [("z/a", b"x")], records=[(77, 0, b"?")]), "more", want="index data")

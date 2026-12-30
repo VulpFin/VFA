@@ -1174,20 +1174,32 @@ def cmd_extract(args):
                                 workers=args.threads)
         LOGGER.info(f"Extracted {len(files)} file(s) to {outdir}")
 
-def _check_append_paths(old, items):
+def _check_append_paths(old, items, folder):
     """Refuse additions that would leave an archive `vfa x` rejects as a whole: a path that cannot be extracted
-    safely, or one that is a file in one place and a directory in another."""
+    safely, or one that is a file in one place and a directory in another. Whether two names are one path is asked of
+    the volume the archive is on, as extraction asks its destination (Windows: "foo" and "FOO/a" clash)."""
     norm = vx._norm
     new = {norm(str(fp)): et for fp, _, et in items}
     for fp, _, _ in items:
         if norm(str(fp)): vx._check_rel(str(fp))           # "." is fine: extraction ignores it
-    kinds = {norm(e["path"]): e["entry_type"] for e in old}; kinds.update(new)
-    for p in kinds:
-        parts = p.split("/")
-        for i in range(1, len(parts)):
+    kinds = {norm(e["path"]): e["entry_type"] for e in old}; kinds.update(new); kinds.pop("", None)
+    alias, _ = vx._alias_key_for(folder)
+    top = vx._probe_name(folder, "paths")                  # never created: files that happen to be in folder do not matter
+    key = lambda p: alias(os.path.join(top, *p.split("/")))
+    files: Dict[str, List[str]] = {}
+    for p, et in kinds.items():
+        if et != ET_DIR: files.setdefault(key(p), []).append(p)
+    seen = set()
+    for p, et in kinds.items():
+        parts = p.split("/"); is_new = p in new
+        for i in range(1, len(parts) + (et == ET_DIR)):
             d = "/".join(parts[:i])
-            if kinds.get(d, ET_DIR) != ET_DIR:
-                raise SystemExit(f"Refusing to append: {d!r} would be both a file and a directory in the archive ({p!r} is below it)")
+            if (d, is_new) in seen: continue
+            seen.add((d, is_new))
+            for f in files.get(key(d), ()):
+                if is_new or f in new:                     # a clash the archive already had is not this append's doing
+                    raise SystemExit(f"Refusing to append: {f!r} would be both a file and a directory in the archive "
+                                     f"({p!r} needs {d!r} as a directory)")
 
 def cmd_append_v2(c, args):
     """Append to a VFA2 archive. The result is written next to the archive and then takes its place in one step, so
@@ -1210,8 +1222,8 @@ def cmd_append_v2(c, args):
             LOGGER.warning(f"Skipping {it[0]}: it is the archive being appended to"); continue
         items.append(it)
     if not items: raise SystemExit("Nothing to append")
-    _check_append_paths(c.entries, items)
     folder = os.path.dirname(path)
+    _check_append_paths(c.entries, items, folder)
     free = shutil.disk_usage(folder).free
     if free < c.size:
         raise SystemExit(f"Not enough free space in {folder}: append writes a new copy of the archive first "
