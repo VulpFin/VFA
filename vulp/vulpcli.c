@@ -31,6 +31,7 @@ static const struct { int id; uint8_t p[2]; size_t plen; } CONFIGS[] = {
 #define CM_BITS   16
 #define STL_FUZZ  8084      /* the 84-byte header and 160 triangles */
 #define OBJ_FUZZ  8192
+static const uint8_t ZIPS[] = {0x01, 0x03, 0x04, 0x06, 0x09, 0x11, 0x19, 0x22, 0x26, 0x2a};     /* vulp_deflate methods to digest */
 
 static size_t stl_prefix(size_t n) { return n >= 84 ? 84 : 0; }
 static size_t stl_count(size_t n) { return (n - stl_prefix(n)) / 50; }
@@ -137,15 +138,30 @@ static int digest(const char *path)
         }
         free(st);
     }
-    if (!bad) {                     /* vulp-obj; output that would not fit in m+4096 counts as empty */
-        size_t m = n < CM_DIGEST ? n : CM_DIGEST, olen = 0, cap = m + 4096;
+    if (!bad) {                     /* vulp-obj, both syntaxes; output that would not fit in m+4096 counts as empty */
+        size_t m = n < CM_DIGEST ? n : CM_DIGEST, olen, cap = m + 4096;
         uint8_t *ob = (uint8_t *)malloc(cap);
-        int rc = ob ? vulp_obj_encode(in, m, ob, cap, &olen) : VULP_E_NOMEM;
-        if (rc == VULP_E_SPACE) olen = 0;
-        else if (rc != VULP_OK || vulp_obj_decode(ob, olen, back, m) != VULP_OK || memcmp(back, in, m)) bad = 1;
-        h = crc(h, ob, olen);
-        if (!bad) printf(" obj=%lu", (unsigned long)olen);
+        int rc, syn;
+        for (syn = 0; syn < 2 && !bad; syn++) {
+            olen = 0;
+            rc = ob ? vulp_obj_encode(in, m, syn, ob, cap, &olen) : VULP_E_NOMEM;
+            if (rc == VULP_E_SPACE) olen = 0;
+            else if (rc != VULP_OK || vulp_obj_decode(ob, olen, back, m) != VULP_OK || memcmp(back, in, m)) bad = 1;
+            h = crc(h, ob, olen);
+            if (!bad) printf(syn ? " xml=%lu" : " obj=%lu", (unsigned long)olen);
+        }
         free(ob);
+    }
+    if (!bad) {                     /* the deflate replays of vulp-3mf */
+        size_t m = n < CM_DIGEST ? n : CM_DIGEST, zlen, cap = m + m / 8 + 4096, k, sum = 0;
+        uint8_t *z = (uint8_t *)malloc(cap);
+        for (k = 0; k < sizeof ZIPS && !bad; k++) {
+            zlen = 0;
+            if (!z || vulp_deflate(in, m, ZIPS[k], z, cap, &zlen) != VULP_OK) bad = 1;
+            else { h = crc(h, z, zlen); sum += zlen; }
+        }
+        if (!bad) printf(" zip=%lu", (unsigned long)sum);
+        free(z);
     }
     printf(" digest=%08lx%s\n", (unsigned long)h, bad ? " ROUNDTRIP-FAIL" : "");
     free(in); free(flt); free(enc); free(dec); free(back);
@@ -179,7 +195,7 @@ static int fuzz(const char *path, long iters, unsigned long seed)
     nob = n < OBJ_FUZZ ? n : OBJ_FUZZ;
     enc[4] = (uint8_t *)malloc(nob * 2 + 4096); len[4] = 0;
     if (!enc[4]) return 1;
-    if (vulp_obj_encode(in, nob, enc[4], nob * 2 + 4096, &len[4]) != VULP_OK)
+    if (vulp_obj_encode(in, nob, n && in[0] == '<', enc[4], nob * 2 + 4096, &len[4]) != VULP_OK)
         len[4] = 0;                            /* refused (it holds bytes 1 or 2): fuzz an empty payload */
     rng_state = seed * 0x9E3779B97F4A7C15ULL + 1;
     for (it = 0; it < iters; it++) {
@@ -206,6 +222,10 @@ static int fuzz(const char *path, long iters, unsigned long seed)
         if (rc != VULP_OK) refused++;
         else if (outn == ref_n && !memcmp(out, in, ref_n)) same++;
         else differ++;
+        if ((it & 15) == 13) {                 /* any bytes can be deflated; too small a buffer must be refused */
+            size_t zcap = rnd() % (n + 1), zn = mlen < OBJ_FUZZ ? mlen : OBJ_FUZZ, zlen = 0;
+            if (vulp_deflate(mut, zn, ZIPS[rnd() % sizeof ZIPS], out, zcap, &zlen) == VULP_OK && zlen > zcap) return 1;
+        }
         free(mut);
     }
     /* "differ" is not a format failure by itself: VFA2 checks every decoded chunk against its CRC32 */

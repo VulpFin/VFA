@@ -11,6 +11,11 @@
  *      vertex and the value of a new texture coordinate follow at once, predicted from the corners already known;
  *   3. vertices and texture coordinates no face uses, and extra columns (vertex colours), in file order;
  *   4. the normals, predicted from the finished shape.
+ *
+ * In a 3MF model (syntax 1, for vulp-3mf) the rows are <vertex x="" y="" z=""/> and <triangle v1="" v2="" v3=""/> tags.
+ * Their numbers are the first three quoted values, and vertices are counted from 0 again in each mesh: a mesh starts at
+ * the first vertex after a triangle.
+ *
  * Vertices with equal positions are treated as one point ("canonical" vertex) with several numbers.
  *
  * Numbers: each kind of row has one number format (Fmt), and a number is stored as an integer s:
@@ -89,7 +94,7 @@ typedef struct { size_t off; uint32_t len; int type, nn, nc, k, tx, nx, rel; } T
 typedef struct { uint32_t to, from, third, onext, oprev, inext, iprev, at[2][3]; } Edge;    /* at: vt/vn at to, from, third */
 
 typedef struct {
-    int enc, bad, nomem; size_t n;
+    int enc, bad, nomem, syntax; size_t n;
     /* arithmetic coder and decisions */
     uint32_t x1, x2, x; uint8_t *out; const uint8_t *in; size_t ip, cap;
     int16_t stretch[4096]; uint32_t dt[1024];
@@ -879,7 +884,16 @@ done:
 
 /* What the template s is, from its text. \1 stands for a number; \2 for a minus sign and a number that counts back from
  * the last row, in faces and lines. Returns 0 if it is not a valid one. */
-static int tpl_parse(Tpl *T, const uint8_t *s, uint32_t len)
+static int blank(uint8_t c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
+
+static int tag(const uint8_t *s, uint32_t len)              /* the row an XML line holds: ROWV, ROWF or LIT */
+{
+    uint32_t i = 0;
+    while (i < len && blank(s[i])) i++;
+    return len - i > 8 && !memcmp(s + i, "<vertex ", 8) ? ROWV : len - i > 10 && !memcmp(s + i, "<triangle ", 10) ? ROWF : LIT;
+}
+
+static int tpl_parse(Tpl *T, const uint8_t *s, uint32_t len, int syntax)
 {
     uint32_t i, c = 0;
     uint8_t N = 1;                                          /* what marks a number here */
@@ -888,6 +902,11 @@ static int tpl_parse(Tpl *T, const uint8_t *s, uint32_t len)
     for (i = 0; i < len; i++) if (s[i] == 1 || s[i] == 2) { if (!c) N = s[i]; else if (s[i] != N) return 0; c++; }
     if (!c) return 1;
     if (len < 4 || c > MAXC * 3) return 0;
+    if (syntax) {
+        for (i = 0; i < len; i++) if (s[i] == N && (!i || i + 1 == len || s[i - 1] != '"' || s[i + 1] != '"')) return 0;
+        T->type = tag(s, len); T->nn = T->nc = 3; T->k = 1;
+        return T->type != LIT && c == 3 && N == 1;
+    }
     T->nn = (int)c; T->rel = N == 2;
     if (T->rel && s[0] != 'f' && s[0] != 'l') return 0;
     if (s[0] == 'l' && s[1] == ' ') {
@@ -960,7 +979,7 @@ static void lines(Z *z)
                 if (z->enc) { N = z->tpl[t]; text(z, N.off, &N.len, 0); }
                 else {
                     N.len = 0; N.off = text(z, 0, &N.len, 0);
-                    if (z->bad || !tpl_parse(&N, z->src + N.off, N.len) || !tpl_fits(z, &N) || !tpl_add(z, &N)) { z->bad = 1; break; }
+                    if (z->bad || !tpl_parse(&N, z->src + N.off, N.len, z->syntax) || !tpl_fits(z, &N) || !tpl_add(z, &N)) { z->bad = 1; break; }
                 }
                 known++;
             }
@@ -1062,17 +1081,21 @@ static void body(Z *z)
 static int render(Z *z, uint8_t *out)
 {
     size_t o = 0, at[4] = {0, 0, 0, 0}, fp = 0;
-    uint32_t l, i, rows[4] = {0, 0, 0, 0};
+    uint32_t l, i, rows[4] = {0, 0, 0, 0}, base = 0;
+    int faces = 0;
     char b[MAXTOK + 32];
     for (l = 0; l < z->nrec; l++) {
         const Tpl *T = &z->tpl[z->rec[l]];
         const uint8_t *s = z->src + T->off;
         int c = 0, n;
+        if (z->syntax && T->type == ROWV && faces) { base = rows[0]; faces = 0; }
+        if (T->type == ROWF) faces = 1;
         for (i = 0; i < T->len; i++) {
             if (s[i] != 1 && s[i] != 2) { if (o == z->n) return 0; out[o++] = s[i]; continue; }
             if (T->type >= ROWF) {
                 int64_t v = (int64_t)z->f[fp++] + 1;
                 if (T->rel) { v -= (int64_t)rows[c % T->k == 0 ? 0 : c % T->k == T->tx ? 1 : 2] + 1; if (v >= 0) return 0; c++; }
+                if (z->syntax) { v -= (int64_t)base + 1; if (v < 0) return 0; }
                 n = put_dec(b, v, 0, 0, 0, 0);
             }
             else { int k = T->type == ROWV && c >= 3 ? 3 : T->type - ROWV; n = put_num(z, &z->g[k], at[k]++, b); c++; }
@@ -1099,7 +1122,8 @@ int vulp_obj_decode(const uint8_t *in, size_t in_len, uint8_t *out, size_t n)
     if (!z) return VULP_E_NOMEM;
     z->nrec = (uint32_t)in[0] | (uint32_t)in[1] << 8 | (uint32_t)in[2] << 16 | (uint32_t)in[3] << 24;
     z->welded = in[4] & 1; z->rawn = in[4] >> 1;
-    z->bad = z->nrec > n || in[4] > 3 || in[5];
+    z->bad = z->nrec > n || in[4] > 3 || in[5] > 1;
+    z->syntax = in[5];
     for (k = 0; k < 4; k++) {
         const uint8_t *q = in + 6 + 5 * k;
         Fmt *f = &z->g[k].f;
@@ -1220,6 +1244,38 @@ static void push(Z *z, int k, size_t off, size_t len)       /* a number of group
     z->g[k].s[z->g[k].kh++] = (int64_t)off << 8 | (int64_t)len;       /* kh counts numbers while parsing */
 }
 
+static size_t line_end(const uint8_t *in, size_t i, size_t n, int syntax)        /* lines end at \n, in XML also after > */
+{
+    const uint8_t *t = syntax ? (const uint8_t *)memchr(in + i, '>', n - i) : NULL, *q;
+    size_t e = t ? (size_t)(t - in) + 1 : n;
+    q = (const uint8_t *)memchr(in + i, '\n', e - i);
+    if (q) e = (size_t)(q - in) + 1;
+    else if (t) {                                           /* white space that ends the line stays with it */
+        if (e < n && in[e] == '\r') e++;
+        if (e < n && in[e] == '\n') e++;
+    }
+    return e;
+}
+
+/* split() for XML: the first three quoted values are the numbers */
+static int split_xml(const uint8_t *p, size_t len, uint8_t *t, uint32_t *tl, uint32_t *tok, int *nt)
+{
+    int type = len <= 65535 ? tag(p, (uint32_t)len) : LIT, n = 0;
+    size_t i = 0, j;
+    if (type == LIT) return LIT;
+    *tl = 0;
+    while (i < len) {
+        t[(*tl)++] = p[i++];
+        if (p[i - 1] != '"' || n == 3) continue;
+        for (j = i; j < len && p[j] != '"'; j++) if (type == ROWF && (p[j] < '0' || p[j] > '9')) return LIT;
+        if (j == len || j == i || j - i > (type == ROWF ? 9 : MAXTOK) || (type == ROWF && p[i] == '0' && j - i > 1)) return LIT;
+        tok[n++] = (uint32_t)i << 8 | (uint32_t)(j - i);
+        t[(*tl)++] = 1; t[(*tl)++] = '"'; i = j + 1;
+    }
+    *nt = n;
+    return n == 3 ? type : LIT;
+}
+
 /* Split one line; its template goes to t (room for the whole line). Returns the type; numbers of faces go to f. */
 static int split(const uint8_t *p, size_t len, uint8_t *t, uint32_t *tl, uint32_t *tok, int *nt)
 {
@@ -1294,12 +1350,13 @@ static void parse(Z *z, const uint8_t *in, size_t n)
     size_t i, e, lines = 0, rows[5] = {0}, c;
     uint8_t *t = NULL;
     uint32_t tok[MAXC * 3], tl = 0;
-    int nt = 0, k, x, seen = 0;
+    int nt = 0, k, x, seen = 0, faces = 0;
+    uint32_t base = 0;
     Hash H;
     /* first the most rows there can be of each kind and their numbers per row, then the lines */
     for (i = 0; i < n; i = e) {
-        const uint8_t *q = (const uint8_t *)memchr(in + i, '\n', n - i);
-        e = q ? (size_t)(q - in) + 1 : n; lines++;
+        e = line_end(in, i, n, z->syntax); lines++;
+        if (z->syntax) { k = tag(in + i, (uint32_t)(e - i)); if (k == ROWF) z->cf += 3; else rows[k]++; continue; }
         k = in[i] == 'v' && e - i > 1 ? in[i + 1] == ' ' || in[i + 1] == '\t' ? ROWV : in[i + 1] == 't' ? ROWT : in[i + 1] == 'n' ? ROWN : LIT : LIT;
         rows[k]++;
         if (in[i] == 'f' || in[i] == 'l') for (c = i + 1; c < e; c++) z->cf += in[c] >= '0' && in[c] <= '9' && (in[c - 1] < '0' || in[c - 1] > '9');
@@ -1309,7 +1366,7 @@ static void parse(Z *z, const uint8_t *in, size_t n)
     z->rec = (uint32_t *)words(z, lines, 0); z->f = (uint32_t *)words(z, z->cf, 0);
     if (!z->txt || !t || !hash_grow(z, &H) || z->bad) { z->bad = z->nomem = 1; free(H.h); free(t); return; }
     z->g[0].nc = z->g[2].nc = 3;
-    for (i = 0; i < n; ) {            /* the first v and vt rows say how many numbers all have */
+    for (i = z->syntax ? n : 0; i < n; ) {                  /* the first v and vt rows say how many numbers all have */
         const uint8_t *q = (const uint8_t *)memchr(in + i, '\n', n - i);
         e = q ? (size_t)(q - in) + 1 : n;
         k = split(in + i, e - i, t, &tl, tok, &nt);
@@ -1324,23 +1381,25 @@ static void parse(Z *z, const uint8_t *in, size_t n)
         if (!z->g[k].s || !z->g[k].fl) z->bad = z->nomem = 1;
     }
     for (i = 0; i < n && !z->bad; i = e) {
-        const uint8_t *q = (const uint8_t *)memchr(in + i, '\n', n - i), *s = t;
+        const uint8_t *s = t;
         Tpl T;
-        e = q ? (size_t)(q - in) + 1 : n;
-        k = split(in + i, e - i, t, &tl, tok, &nt);
-        if (k != LIT && (!nt || !tpl_parse(&T, t, tl) || T.type != k || !tpl_fits(z, &T))) k = LIT;
+        e = line_end(in, i, n, z->syntax);
+        k = z->syntax ? split_xml(in + i, e - i, t, &tl, tok, &nt) : split(in + i, e - i, t, &tl, tok, &nt);
+        if (k != LIT && (!nt || !tpl_parse(&T, t, tl, z->syntax) || T.type != k || !tpl_fits(z, &T))) k = LIT;
         if (k >= ROWF) {
             for (x = 0; x < nt; x++) {
                 uint32_t v = 0, o = tok[x] >> 8, len = tok[x] & 255, u;
                 int w = x % T.k;
                 Group *g = &z->g[!w ? 0 : w == T.tx ? 1 : 2];
                 for (u = 0; u < len; u++) v = v * 10 + (uint32_t)(in[i + o + u] - '0');
+                if (z->syntax) v += base + 1;
                 if (v > g->n) break;
                 if (T.rel) v = g->n + 1 - v;
                 z->f[z->nf + (size_t)x] = v - 1;
             }
-            if (x < nt) k = LIT; else z->nf += (size_t)nt;
+            if (x < nt) k = LIT; else { z->nf += (size_t)nt; faces = 1; }
         } else if (k != LIT) {
+            if (z->syntax && faces) { base = z->g[0].n; faces = 0; }
             for (x = 0; x < nt; x++) push(z, k == ROWV && x >= 3 ? 3 : k - ROWV, i + (tok[x] >> 8), tok[x] & 255);
             z->g[k - ROWV].n++;
         }
@@ -1382,16 +1441,16 @@ static void survey(Z *z)
     z->rawn = odd * 2 > all;
 }
 
-int vulp_obj_encode(const uint8_t *in, size_t n, uint8_t *out, size_t cap, size_t *out_len)
+int vulp_obj_encode(const uint8_t *in, size_t n, int syntax, uint8_t *out, size_t cap, size_t *out_len)
 {
     Z *z;
     int rc, k;
-    if (n > VULP_OBJ_MAXRAW) return VULP_E_PARAM;
+    if (n > VULP_OBJ_MAXRAW || syntax < 0 || syntax > 1) return VULP_E_PARAM;
     if (memchr(in, 1, n) || memchr(in, 2, n)) return VULP_E_SPACE;      /* they mark numbers in templates */
     if (cap < HEAD + 4) return VULP_E_SPACE;
     z = z_new(1, n);
     if (!z) return VULP_E_NOMEM;
-    z->src = in; z->out = out; z->cap = cap; z->ip = HEAD;
+    z->src = in; z->out = out; z->cap = cap; z->ip = HEAD; z->syntax = syntax;
     parse(z, in, n);
     if (!z->bad) {
         for (k = 0; k < 4; k++) {
@@ -1404,7 +1463,7 @@ int vulp_obj_encode(const uint8_t *in, size_t n, uint8_t *out, size_t cap, size_
     }
     if (!z->bad) {
         for (k = 0; k < 4; k++) out[k] = (uint8_t)(z->nrec >> (8 * k));
-        out[4] = (uint8_t)(z->welded | z->rawn << 1); out[5] = 0;
+        out[4] = (uint8_t)(z->welded | z->rawn << 1); out[5] = (uint8_t)syntax;
         for (k = 0; k < 4; k++) {
             const Fmt *f = &z->g[k].f;
             uint8_t *q = out + 6 + 5 * k;

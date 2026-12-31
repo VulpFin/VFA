@@ -9,7 +9,7 @@ VFA correctness harness (VFA1 and VFA2). No pytest needed:
     python test_vfa.py --big            # also the >4 GiB single-file tests (needs ~13 GB free, slow)
     python test_vfa.py --fuzz 5000      # more fuzz cases per archive (default 600)
     python test_vfa.py --only fuzz,ra   # groups: roundtrip,sample,encrypt,append,ra,refuse,paths,fuzz,determinism,sfx,signed,
-                                        #         codec,native,lz,cm,stl,obj,dedup,big
+                                        #         codec,native,lz,cm,stl,obj,3mf,dedup,big
 
 What "pass" means:
   roundtrip     every file comes back byte-identical (all methods x solid/non-solid, multi-block, edge-case files)
@@ -1170,7 +1170,7 @@ def t2_codec(work, corpus):
 
 # ---- native builds
 
-NATIVE_SRC = ["vulp/vulp.c", "vulp/vulp_lz.c", "vulp/vulp_cm.c", "vulp/vulp_stl.c", "vulp/vulp_obj.c", "vulp/vulpcli.c"]
+NATIVE_SRC = ["vulp/vulp.c", "vulp/vulp_lz.c", "vulp/vulp_cm.c", "vulp/vulp_stl.c", "vulp/vulp_obj.c", "vulp/vulp_zip.c", "vulp/vulpcli.c"]
 FP_TYPES = re.compile(r"\b(float|double|_Float\d+|__fp16|_Complex|fenv_t)\b|#\s*include\s*<(math|fenv|tgmath|complex)\.h>|\b(fabs|sqrt|pow|exp|log|log2|floor|ceil|round)\s*\(")
 # x86 floating-point arithmetic/conversion (SSE/AVX scalar+packed, x87). Plain moves/bitwise (movaps, pxor) are integer-safe.
 FP_INSN = re.compile(r"\b(v?(add|sub|mul|div|sqrt|min|max|rcp|rsqrt|round|cmp|comi|ucomi|h?addsub|hadd|hsub|dp)(ss|sd|ps|pd)|"
@@ -1212,7 +1212,7 @@ def t2_native(work, corpus):
     srcs = [str(HERE / s) for s in NATIVE_SRC]
     # 1. source lint: no floating-point types or math in the codec (C) ...
     hits = []
-    for f in ["vulp/vulp.c", "vulp/vulp_lz.c", "vulp/vulp_cm.c", "vulp/vulp_stl.c", "vulp/vulp_obj.c", "vulp/vulp.h", "vulp/vulpcli.c", "vulp/vulpmodule.c"]:
+    for f in ["vulp/vulp.c", "vulp/vulp_lz.c", "vulp/vulp_cm.c", "vulp/vulp_stl.c", "vulp/vulp_obj.c", "vulp/vulp_zip.c", "vulp/vulp.h", "vulp/vulpcli.c", "vulp/vulpmodule.c"]:
         for ln, line in enumerate(strip_c_comments((HERE / f).read_text()).splitlines(), 1):
             if FP_TYPES.search(line): hits.append(f"{f}:{ln}: {line.strip()}")
     check("native: no float/double/<math.h> in the C codec sources", not hits, str(hits[:5]))
@@ -1226,7 +1226,8 @@ def t2_native(work, corpus):
                                                 "_stored_decode", "_flush", "chunk_data", "filter_label", "parse_filter",
                                                 "_lz_encode", "_lz_decode", "_cm_encode", "_cm_decode", "cm_bits",
                                                 "_code_hints", "_segment", "_reference", "_resume", "_in_base", "_drop_replaced",
-                                                "_append", "add_file", "_chunk", "_mesh_part", "_add_stl", "_add_obj", "is_obj", "_obj_decode", "_encode_obj_chunk", "obj_model_bytes", "stl_triangles", "_stl_encode",
+                                                "_append", "add_file", "_chunk", "_mesh_part", "_add_stl", "_add_whole", "is_obj", "_obj_decode", "_encode_obj_chunk", "obj_model_bytes", "_mesh_wins",
+                                                "is_3mf", "mf_text_limit", "mf_model_bytes", "_mf_stream", "_mf_decode", "_mf_split", "_encode_3mf_chunk", "stl_triangles", "_stl_encode",
                                                 "_stl_decode", "_encode_stl_chunk", "stl_model_bytes"}}
     hits = []
     for fname, funcs in targets.items():
@@ -1257,7 +1258,7 @@ def t2_native(work, corpus):
     inputs = []; ind = work / "native_in"; ind.mkdir(parents=True, exist_ok=True)
     def add_input(data):
         dst = ind / f"in{len(inputs):03d}.bin"; dst.write_bytes(data); inputs.append(dst)
-    add_input(stl_file(stl_sphere(40))); add_input(obj_text(12))     # first, so the sanitizer runs below include real meshes
+    add_input(stl_file(stl_sphere(40))); add_input(obj_text(12)); add_input(xml_text(12))     # first, so the sanitizer runs below include real meshes
     for f in sorted(p for p in corpus.rglob("*") if p.is_file()):
         add_input(f.read_bytes()[:1 << 20])
     smp = HERE / "sample"
@@ -1301,7 +1302,10 @@ def t2_native(work, corpus):
                 for places in (0, 4):                  # vulp-stl on the same prefix
                     st.append(C.stl_encode(m, places, pre, (len(m) - pre) // 50) or b""); h = zlib.crc32(st[-1], h)
                 ob = C.obj_encode(m) or b""; h = zlib.crc32(ob, h)      # and vulp-obj
-                lines.append(f"size={len(d)} tans={tl} lz={len(lz)} cdc={len(cuts)} cm={len(cm)} stl0={len(st[0])} stl4={len(st[1])} obj={len(ob)} digest={h:08x}")
+                xm = C.obj_encode(m, 1) or b""; h = zlib.crc32(xm, h); zn = 0
+                for how in (0x01, 0x03, 0x04, 0x06, 0x09, 0x11, 0x19, 0x22, 0x26, 0x2a):   # vulpcli ZIPS, written by the reference
+                    zz = deflated(m, how) if len(m) < 20000 else c_deflated(C, m, how); zn += len(zz); h = zlib.crc32(zz, h)
+                lines.append(f"size={len(d)} tans={tl} lz={len(lz)} cdc={len(cuts)} cm={len(cm)} stl0={len(st[0])} stl4={len(st[1])} obj={len(ob)} xml={len(xm)} zip={zn} digest={h:08x}")
             check("native: the _vulp extension (as bundled into the stubs) matches the standalone builds", "\n".join(lines) + "\n" == ref[1],
                   f"{lines[:2]} vs {ref[1].splitlines()[:2]}")
         except ImportError:
@@ -1310,7 +1314,7 @@ def t2_native(work, corpus):
     objs = []
     for label, mk in comps:
         if "O0" in label or "Od" in label: continue
-        for src in ("vulp/vulp.c", "vulp/vulp_lz.c", "vulp/vulp_cm.c", "vulp/vulp_stl.c", "vulp/vulp_obj.c"):
+        for src in ("vulp/vulp.c", "vulp/vulp_lz.c", "vulp/vulp_cm.c", "vulp/vulp_stl.c", "vulp/vulp_obj.c", "vulp/vulp_zip.c"):
             obj = work / ("obj_" + re.sub(r"\W+", "_", label + "_" + src) + ".o")
             argv, env = mk([str(HERE / src)], obj)
             r = subprocess.run(argv, capture_output=True, text=True, env=env, cwd=work)
@@ -1761,6 +1765,207 @@ def t2_obj(work, quick):
         r = vfa("c", work / "obj_no.vfa", "m/b_note.txt", *argv, cwd=top, expect=None)
         check(f"vfa2 obj: '{' '.join(argv)}' is refused", r.returncode != 0 and why in r.stderr + r.stdout, r.stderr[-200:])
 
+# ================================================================ VFA2: vulp-3mf (3MF models: XML meshes in a ZIP)
+
+ZIP_METHODS = [*range(0x01, 0x0a), *range(0x11, 0x1a), *range(0x22, 0x2b)]
+
+def deflated(data, method):
+    """data as the reference implementation deflates it, without knowing the size beforehand"""
+    import vulp_ref as R
+    z = R._Deflate(bytes(data), method); return z.miniz() if method >> 4 == 2 else z.zlib()
+
+def c_deflated(C, data, method):
+    """The same from the C extension, which must be told the size: zlib knows it for zlib's methods; else the reference does"""
+    import zlib
+    if method >> 4 < 2:
+        z = zlib.compressobj(method & 15, zlib.DEFLATED, -15, 8 + (method >> 4)); n = len(z.compress(data) + z.flush())
+        try: return C.deflate(data, method, n)
+        except ValueError: pass                           # Python was built with some other zlib
+    return C.deflate(data, method, len(deflated(data, method)))
+
+def xml_text(n, fmt="%.6f", eol="\n", meshes=1, attrs="", seed=1):
+    """A 3MF model part made here from obj_text's mesh."""
+    out = ['<?xml version="1.0" encoding="UTF-8"?>', '<model unit="millimeter" xml:lang="en-US">', " <resources>"]
+    for k in range(meshes):
+        lines = [l.split() for l in obj_text(n, fmt, form="v", seed=seed + k).decode().splitlines()]
+        out += [f'  <object id="{k + 1}" type="model">', "   <mesh>", "    <vertices>"]
+        out += ['     <vertex x="%s" y="%s" z="%s"/>' % tuple(l[1:4]) for l in lines if l and l[0] == "v"]
+        out += ["    </vertices>", "    <triangles>"]
+        out += ['     <triangle v1="%d" v2="%d" v3="%d"%s/>' % (*(int(i) - 1 for i in l[1:4]), attrs) for l in lines if l and l[0] == "f"]
+        out += ["    </triangles>", "   </mesh>", "  </object>"]
+    return eol.join(out + [" </resources>", ' <build><item objectid="1"/></build>', "</model>", ""]).encode()
+
+def zip_of(members, extra=b"", tail=b""):
+    """A ZIP file from (name, method, data): method None stores the data, else it says how to deflate it. Written by hand,
+    as Python's zipfile deflates with whatever zlib Python was built with."""
+    import zlib
+    out = bytearray(); cd = bytearray()
+    for name, how, data in members:
+        z = data if how is None else deflated(data, how) if isinstance(how, int) else how(data); nm = name.encode()
+        h = struct.pack("<HHHHHIIIHH", 20, 0, 0 if how is None else 8, 0, 33, zlib.crc32(data), len(z), len(data), len(nm), len(extra))
+        cd += b"PK\1\2" + struct.pack("<H", 20) + h + struct.pack("<HHHII", 0, 0, 0, 0, len(out)) + nm + extra; out += b"PK\3\4" + h + nm + extra + z
+    at = len(out); out += cd
+    return bytes(out + b"PK\5\6" + struct.pack("<HHHHIIH", 0, 0, len(members), len(members), len(cd), at, len(tail)) + tail)
+
+def t2_3mf(work, quick):
+    import vfa2 as V2, vulp_ref as R, zlib
+    try: import _vulp as C
+    except ImportError:
+        check("vfa2 3mf: the _vulp C extension is built", False, "not importable"); return
+    rnd = random.Random(78); n = 4 if quick else 6
+    # 1. the two compressors: C and the reference write the same bytes, zlib's when Python has the real one
+    text = xml_text(6)[:30000]; far = rnd.randbytes(1500)
+    raws = {"XML": text, "empty": b"", "one byte": b"x", "two bytes": b"xy", "three equal": b"zzz", "zeros": bytes(40000), "random": rnd.randbytes(20000), "far repeats": far + bytes(31000) + far + rnd.randbytes(900) + far,
+            "small alphabet": bytes(rnd.choices(b"abcd", k=30000)), "skewed": bytes(min(255, int(2 ** (rnd.random() * 9)) & 255) for _ in range(20000)), "short": b"<Types/>" * 5}
+    raws["many symbols"] = bytes(rnd.choices(range(256), weights=[1 + (i * i) % 251 for i in range(256)], k=70000 if not quick else 40000))
+    if quick: raws = {k: v if k in ("random", "many symbols") else v[:7000] for k, v in raws.items()}
+    bad = []; real = "ng" not in zlib.ZLIB_RUNTIME_VERSION; odd = 0
+    for nm, d in raws.items():
+        for m in ZIP_METHODS:
+            z = deflated(d, m)
+            if zlib.decompress(z, -15) != d: bad.append((nm, hex(m), "zlib cannot read it"))
+            try: same = C.deflate(d, m, len(z)) == z == R.deflate(d, m, len(z)) if len(d) < 100 else C.deflate(d, m, len(z)) == z
+            except ValueError: same = False
+            if not same: bad.append((nm, hex(m), "C and reference differ"))
+            how = C.deflate_find(d, z)
+            if not how or deflated(d, how) != z: bad.append((nm, hex(m), "not found"))
+            if real and m < 0x20:
+                o = zlib.compressobj(m & 15, zlib.DEFLATED, -15, 8 + (m >> 4)); odd += o.compress(d) + o.flush() != z
+    check(f"vfa2 3mf: C and the reference deflate {len(raws)} inputs to the same bytes with all {len(ZIP_METHODS)} methods, and each is recognised", not bad, str(bad[:5]))
+    if odd: skip("vfa2 3mf: the zlib methods give zlib's own bytes", f"this Python's zlib ({zlib.ZLIB_RUNTIME_VERSION}) writes other bytes in {odd} cases")
+    else: check("vfa2 3mf: the zlib methods give zlib's own bytes", real or not odd)
+    z = deflated(text, 6); strict = []
+    for impl in (C, R):
+        for a in ((text[:200], 0, 100), (text[:200], 10, 100), (text[:200], 0x10, 100), (text[:200], 0x21, 100), (text[:200], 0x2b, 100), (text[:200], 0x36, 100), (text[:200], 6, 5), (text[:200], 6, 1000)):
+            try: impl.deflate(*a); strict.append((impl.__name__, a[1:]))
+            except ValueError: pass
+    check("vfa2 3mf: unknown methods and wrong sizes are refused", not strict and not C.deflate_find(text, z[:-1]) and not C.deflate_find(text, z + b"\0") and not C.deflate_find(text[:-1], z), str(strict))
+    # 2. the XML syntax of the mesh coder
+    small = xml_text(n); V = b'<vertex x="1.5" y="2" z="-3"/>'; T = b'<triangle v1="0" v2="1" v3="2"/>'
+    cases = {"6 decimals": small, "CRLF": xml_text(n, eol="\r\n"), "one line": xml_text(n, eol=""), "%g": xml_text(n, "%g"), "%.9g": xml_text(n, "%.9g"), "%.17g": xml_text(n, "%.17g"), "three meshes": xml_text(3, meshes=3),
+             "attributes": xml_text(n, attrs=' pid="1" p1="0"'), "one-line meshes": xml_text(3, eol="", meshes=3), "cut": small[:len(small) // 2], "triangles first": T * 9 + V * 9 + T * 9, "alternating": (V * 3 + T) * 60,
+             "indices too large": V * 3 + b'<triangle v1="0" v2="3" v3="4294967295"/>' * 20 + V * 3 + T * 9, "odd tags": (V + b'<vertex x="1" y="2"/><vertex x=\'1\' y=\'2\' z=\'3\'/><vertex/><triangle v1="1" v2="-1" v3="2"/><triangle v1="01" v2="1" v3="2"/><triangle />< vertex >') * 30,
+             "names swapped": b'<vertex z="1" y="2" x="3" w="4"/>\n' * 50 + b'<triangle v3="0" v2="1" v1="2"/>\r' * 50, "not XML": b"The quick brown fox > the lazy dog.\n" * 90, "no tags": b"abc " * 4000, "only >": b">" * 3000, "OBJ text": obj_text(3), "empty": b""}
+    mism = []
+    for nm, d in cases.items():
+        e = C.obj_encode(d, 1)
+        if e is None: mism.append(f"{nm}: refused"); continue
+        for impl in (C, R):
+            try:
+                if impl.obj_decode(e, len(d)) != d: mism.append(f"{nm}: {impl.__name__}")
+            except ValueError as ex: mism.append(f"{nm}: {impl.__name__}: {ex}")
+    check(f"vfa2 3mf: C and the reference decode {len(cases)} kinds of XML exactly", not mism, str(mism[:6]))
+    crash = []; disagree = []; stats = {"refused": 0, "identical": 0, "different": 0}
+    tiny = [(d, C.obj_encode(d, 1)) for d in (xml_text(2), xml_text(1, "%.9g", meshes=3), xml_text(2, eol="", attrs=' pid="1"'), cases["alternating"][:3000], cases["odd tags"][:2000])]
+    for it in range(150 if quick else 900):
+        d, e = tiny[it % len(tiny)]; m, how = mutate(e, rnd) if it % 3 else (bytes((*e[:it % 26], rnd.randrange(8), *e[it % 26 + 1:])), "header"); res = []
+        for impl in (C, R):
+            try: out = impl.obj_decode(m, len(d)); res.append(out); stats["identical" if out == d else "different"] += 1
+            except ValueError: res.append(None); stats["refused"] += 1
+            except Exception as ex: crash.append((impl.__name__, how, repr(ex))); res.append(None)
+        if res[0] != res[1]: disagree.append((it, how))
+    check(f"vfa2 3mf: C and the reference agree on damaged XML payloads {stats}", not crash and not disagree, str((crash[:3], disagree[:5])))
+    # 3. whole files: what is unpacked, and that every odd ZIP comes back exactly
+    png = rnd.randbytes(3000); model = xml_text(8, seed=3); rels = b'<Relationships><Relationship Target="/3D/3dmodel.model" Id="rel0"/></Relationships>' * 4; ini = b"; layer_height = 0.2\n; infill = 15%\n" * 60
+    parts = lambda how: [("[Content_Types].xml", how, rels), ("3D/3dmodel.model", how, model), ("Metadata/thumbnail.png", None, png), ("Metadata/print.config", how, ini)]
+    good = zip_of(parts(6)); flush = lambda d: (lambda o: o.compress(d[:9999]) + o.flush(zlib.Z_FULL_FLUSH) + o.compress(d[9999:]) + o.flush())(zlib.compressobj(6, zlib.DEFLATED, -15))
+    zips = {"zlib 6": good, "miniz 6": zip_of(parts(0x26)), "zlib 1": zip_of(parts(1)), "zlib 9, memLevel 9": zip_of(parts(0x19)), "extra fields and a comment": zip_of(parts(6), extra=b"\x01\x99\x04\0abcd", tail=b"made by a test"),
+            "bytes in front": b"PK\3\4 junk" + good, "bytes behind": good + b"\0" * 50, "model with bytes 1 and 2": zip_of([("3D/a.model", 6, b"\1\2" + model)]), "two models": zip_of([("3D/a.model", 0x26, model), ("3D/b.MODEL", 6, xml_text(6, seed=9))])}
+    not_ours = {"stored": zip_of([("3D/a.model", None, model)]), "flushed": zip_of([("3D/a.model", flush, model)]), "no directory": good[:good.index(b"PK\1\2")], "not a ZIP": b"PK\3\4" + rnd.randbytes(9000), "damaged data": zip_of([("3D/a.model", lambda d: rnd.randbytes(9000), model)])}
+    bad = []
+    for nm, d in {**zips, **not_ours}.items():
+        s = V2._mf_split(d)
+        if (s is None) != (nm in not_ours): bad.append(f"{nm}: {'not ' if s is None else ''}unpacked"); continue
+        fid, _, cid, cp, pay, info = V2._encode_3mf_chunk(d, V2.CODER_LZ, None, 5)
+        if (cid == V2.CODER_3MF) != (s is not None) and nm != "model with bytes 1 and 2": bad.append(f"{nm}: coder {cid}"); continue
+        if V2.FILTERS[fid].decode(_, V2.CODERS[cid].decode(cp, pay, len(d)), len(d)) != d: bad.append(f"{nm}: wrong bytes")
+        if nm == "zlib 6" and (len(pay) - len(png)) * 2 > len(d) - len(png): bad.append(f"{nm}: {len(d)} -> {len(pay)}")
+    check(f"vfa2 3mf: {len(zips)} kinds of 3MF file are unpacked and come back exactly, {len(not_ours)} others are left alone", not bad, str(bad[:5]))
+    bomb = zip_of([("3D/a.model", 9, b"<a>" + bytes(9_000_000 if not quick else 2_000_000))]); s = V2._mf_split(bomb)
+    check("vfa2 3mf: a ZIP that unpacks to far more than its size is not unpacked", s is None and len(bomb) < 20_000)
+    # payloads that break a rule
+    _, _, _, cp, pay, _ = V2._encode_3mf_chunk(good, V2.CODER_LZ, None, 5); count, nr, nt = V2.MF_HEAD.unpack_from(pay); H = V2.MF_HEAD.size; P = V2.MF_PART
+    tab = [P.unpack_from(pay, H + i * P.size) for i in range(count)]; k = next(i for i, p in enumerate(tab) if p[0] & 0x80); rest = pay[H + count * P.size:]
+    make = lambda t=tab, h=None, r=rest: V2.MF_HEAD.pack(*(h or (len(t), nr, nt))) + b"".join(P.pack(*p) for p in t) + r
+    swap = lambda i, p: make([p if j == i else q for j, q in enumerate(tab)])
+    r1 = V2.MF_STREAM.unpack_from(rest); t_at = V2.MF_STREAM.size + r1[1] + r1[2]; how, a, b = tab[k]
+    wrong = {"unknown method": swap(k, (0x8a, a, b)), "plain part from the text": swap(k, (0x80, a, b)), "another level": swap(k, (0x81 if how != 0x81 else 0x89, a, b)), "output one byte longer": swap(k, (how, a, b + 1)),
+             "part taken from the other stream": swap(k, (how & 0x7f, a, b)), "empty part": make(tab + [(0, 0, 0)]), "part missing": make(tab[:-1]), "too many parts": make(h=(1 << 31, nr, nt)), "sizes over the limit": make(h=(count, 1 << 28, nt)),
+             "trailing byte": pay + b"\0", "cut": pay[:-1], "head only": pay[:12], "nothing": b"", "R coded with vulp-obj": make(r=b"\x05" + rest[1:]), "unknown stream coder": make(r=b"\x01" + rest[1:]),
+             "OBJ syntax in T": make(r=rest[:t_at + V2.MF_STREAM.size + 1 + 5] + b"\0" + rest[t_at + V2.MF_STREAM.size + 1 + 6:]), "deflate part under 64 bytes": make([(6, 40, 40)] + tab)}
+    bad = [] if V2._mf_decode(cp, make(), len(good)) == good and rest[t_at] == V2.CODER_OBJ else ["the helper itself"]
+    for nm, p in wrong.items():
+        try: V2._mf_decode(cp, p, len(good)); bad.append(nm)
+        except vx.VFAError: pass
+        except Exception as ex: bad.append(f"{nm}: {ex!r}")
+    check(f"vfa2 3mf: {len(wrong)} payloads that break a rule are refused", not bad, str(bad))
+    try: V2._obj_decode(b"\1", C.obj_encode(small, 1), len(small)); check("vfa2 3mf: a vulp-obj chunk with XML syntax is refused", False, "accepted")
+    except vx.VFAError as ex: check("vfa2 3mf: a vulp-obj chunk with XML syntax is refused", "OBJ text" in str(ex), str(ex))
+    # 4. the archive
+    top = work / "mf_src"; shutil.rmtree(top, ignore_errors=True); d = top / "m"; d.mkdir(parents=True)
+    tiny_ = zip_of([("a.model", 6, small[:900])])
+    big = zip_of([("3D/3dmodel.model", 6, xml_text(12, seed=4)), ("Metadata/thumbnail.png", None, png)]); assert len(big) > 1 << 14
+    files = {"a.3mf": big, "b_note.txt": b"not a model\n" * 900, "c_copy.3mf": big, "d.3MF": zip_of([("3D/3dmodel.model", 0x26, xml_text(12, seed=5))]), "e_flush.3mf": not_ours["flushed"], "f.zip": good + b"\0", "g_text.3mf": ini * 5, "h_tiny.3mf": tiny_, "i_empty.3mf": b"", "j.obj": obj_text(8)}
+    for nm, b in files.items(): (d / nm).write_bytes(b)
+    def coder_of(arc):
+        with vx.open_container(str(arc)) as c:
+            c.unlock(None); return {e["path"].split("/")[-1]: {c.chunks[x[0]][3] for x in e["extents"]} for e in c.entries}
+    S = V2.CODER_3MF; want = {"a.3mf", "c_copy.3mf", "d.3MF"}
+    for label, flags, names in (("--method cm", ["--method", "cm"], want), ("--3mf on", ["--3mf", "on"], want), ("--3mf on --solid", ["--3mf", "on", "--solid"], want), ("--3mf on, 4 KiB chunks", ["--3mf", "on", "--chunk-exp", "12"], set()),
+                                ("--3mf on --no-dedup", ["--3mf", "on", "--no-dedup"], want), ("default", [], set()), ("--method cm --3mf off", ["--method", "cm", "--3mf", "off"], set())):
+        arc = work / "mf.vfa"; r = vfa("c", arc, "m", "--format", "vfa2", "--threads", "1", *flags, cwd=top)
+        if not check(f"vfa2 3mf: 'vfa c {label}' creates an archive", r.returncode == 0, r.stderr[-300:]): continue
+        by = coder_of(arc)
+        check(f"vfa2 3mf: {label}: vulp-3mf is used for {len(names)} of the files", {k for k, v in by.items() if S in v} == names, str(by))
+        ok, why = extract_cmp(arc, d, work); check(f"vfa2 3mf: {label}: 'vfa t' passes, extracts byte-identically", ok and vfa("t", arc).returncode == 0, why)
+        if names:
+            arc2 = work / "mf2.vfa"; vfa("c", arc2, "m", "--format", "vfa2", "--threads", "4", *flags, cwd=top)
+            check(f"vfa2 3mf: {label}: 4 threads write the same bytes", arc.read_bytes() == arc2.read_bytes())
+    p = build2(work / "mf_enc.vfa", [("z/a.3mf", good)], coder=V2.CODER_LZ, filt=None, mf=True, password=b"pw", kdf=(1, 8192, 1))
+    with vx.open_container(str(p)) as c:
+        c.unlock("pw"); check("vfa2 3mf: encrypted archive", [x[3] for x in c.chunks] == [S] and b"".join(bytes(x) for x in c.iter_entry(next(e for e in c.entries if e["size"]))) == good)
+    src3 = {"z/a.3mf": good, "z/b.txt": b"hello " * 300}; res = {"refused": 0, "identical": 0}; bad = []
+    p = build2(work / "mf_dmg.vfa", list(src3.items()), coder=V2.CODER_LZ, filt=None, mf=True); arc_b = p.read_bytes(); q = work / "mf_dmg2.vfa"
+    for _ in range(200 if quick else 1000):
+        m, how = mutate(arc_b, rnd); q.write_bytes(m)
+        try:
+            with vx.open_container(str(q)) as c:
+                c.unlock(None); same = all(b"".join(bytes(x) for x in c.iter_entry(e)) == src3[e["path"]] for e in c.entries if e["entry_type"] == vx.ET_FILE)
+            res["identical"] += same
+            if not same: bad.append((how, "wrong output"))
+        except vx.VFAError: res["refused"] += 1
+        except Exception as ex: bad.append((how, repr(ex)))
+    for _ in range(300 if quick else 2000):                  # past the checksums: the decoder itself on damaged payloads
+        m, how = mutate(pay, rnd)
+        try: V2._mf_decode(cp, m, len(good))
+        except vx.VFAError: pass
+        except Exception as ex: bad.append((how, repr(ex)))
+    check(f"vfa2 3mf: damaged archives and payloads are refused cleanly, never wrong {res}", not bad and res["refused"], str(bad[:4]))
+    import vfa as VC
+    large = work / "mf_large.3mf"
+    with open(large, "wb") as fh: fh.write(good); fh.truncate(12 << 20)
+    a = VC.build_argparser().parse_args(["c", "x.vfa", "y", "--format", "vfa2", "--3mf", "on", "--threads", "8", "--max-ram-mib", "9000"])
+    n1, n2 = (VC._v2_workers(a, list(VC.iter_tree([str(x)])), V2.CODER_LZ, 1 << 26) for x in (large, d / "a.3mf")); large.unlink()
+    check("vfa2 3mf: the memory budget covers the largest 3MF file", n1 < n2 and (n1 == 1 or n1 * V2.mf_model_bytes(12 << 20, 0) <= 9000 << 20), f"{n1}, {n2} workers")
+    app = work / "mf_app.vfa"; vfa("c", app, "m/b_note.txt", "--format", "vfa2", cwd=top); vfa("a", app, "m/d.3MF", "--3mf", "on", cwd=top)
+    by = coder_of(app); check("vfa2 3mf: 'vfa a --3mf on' appends a 3MF chunk to an ordinary archive", by["d.3MF"] == {S} and by["b_note.txt"] == {V2.CODER_LZ}, str(by))
+    p = build2(work / "mf_ref.vfa", [("z/a.3mf", good)], coder=V2.CODER_LZ, filt=None, mf=True); saved = V2._native; V2._native = R
+    try:
+        out = work / "mf_ref_out"; shutil.rmtree(out, ignore_errors=True); open_extract(p, out)
+        check("vfa2 3mf: the pure-Python reference extracts a C-encoded archive", (out / "z/a.3mf").read_bytes() == good)
+    finally: V2._native = saved
+    saved = V2.CODERS.pop(S)
+    try:
+        try: open_extract(p, work / "mf_old_out"); check("vfa2 refuse: a reader without vulp-3mf names the coder", False, "accepted")
+        except vx.VFAError as ex: check("vfa2 refuse: a reader without vulp-3mf names the coder", "coder id 6" in str(ex), str(ex))
+    finally: V2.CODERS[S] = saved
+    for params, what in ((b"", "0 bytes"), (b"\x02", "model 2"), (b"\x01\0", "2 bytes")):
+        try: V2._mf_decode(params, pay, len(good)); check(f"vfa2 3mf: params {what} refused", False, "accepted")
+        except vx.VFAError as ex: check(f"vfa2 3mf: params {what} refused with a reason ({str(ex)[:60]})", "parameters" in str(ex) or "model" in str(ex), str(ex))
+    for argv, why in ((["--format", "vfa2", "--method", "tans", "--3mf", "on"], "--3mf on needs"), (["--format", "vfa1", "--3mf", "on"], "--format vfa2 only")):
+        r = vfa("c", work / "mf_no.vfa", "m/b_note.txt", *argv, cwd=top, expect=None)
+        check(f"vfa2 3mf: '{' '.join(argv)}' is refused", r.returncode != 0 and why in r.stderr + r.stdout, r.stderr[-200:])
+
 # ================================================================ VFA2: vulp-stl (binary STL meshes)
 # All models are generated here, with integer arithmetic only, so the tests ship nobody's files.
 
@@ -2109,7 +2314,7 @@ def main():
     ap.add_argument("--fuzz", type=int, default=None); ap.add_argument("--only"); ap.add_argument("--keep", action="store_true")
     a = ap.parse_args()
     groups = set(a.only.split(",")) if a.only else {"roundtrip", "sample", "encrypt", "append", "ra", "refuse", "paths",
-                                                     "fuzz", "determinism", "sfx", "signed", "codec", "native", "lz", "cm", "stl", "obj", "dedup"}
+                                                     "fuzz", "determinism", "sfx", "signed", "codec", "native", "lz", "cm", "stl", "obj", "3mf", "dedup"}
     if a.big: groups.add("big")
     n = a.fuzz if a.fuzz is not None else (150 if a.quick else 600)
     work = pathlib.Path(tempfile.mkdtemp(prefix="vfa-test-"))
@@ -2129,7 +2334,7 @@ def main():
                  ("signed", lambda c: t_signed(work, c, "vfa2")), ("codec", lambda c: t2_codec(work, c)),
                  ("native", lambda c: t2_native(work, c)), ("lz", lambda c: t2_lz(work, c)),
                  ("cm", lambda c: t2_cm(work, c, a.quick)),
-                 ("stl", lambda c: t2_stl(work, a.quick)), ("obj", lambda c: t2_obj(work, a.quick)),
+                 ("stl", lambda c: t2_stl(work, a.quick)), ("obj", lambda c: t2_obj(work, a.quick)), ("3mf", lambda c: t2_3mf(work, a.quick)),
                  ("dedup", lambda c: t2_dedup(work, c)), ("fuzz", lambda c: t2_fuzz(work, n, a.quick)),
                  ("big", lambda c: t_big(work, "vfa2"))],
     }

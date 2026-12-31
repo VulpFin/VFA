@@ -23,7 +23,7 @@ Every chunk frame is independently decodable and names the filter and coder that
 end maps files to extents (chunk, offset, length). Readers refuse - by name - any version, feature bit, frame
 flag, coder, filter, entry type or critical index record they do not know.
 
-Coders: 0 stored, 1 vulp-tans (M3), 2 vulp-cm (M5), 3 vulp-lz (M4), 4 vulp-stl (binary STL meshes), 5 vulp-obj (OBJ meshes). Filters: 0 none, 1 delta, 2 shuffle, 3 bcj-x86, 4 bcj-arm64,
+Coders: 0 stored, 1 vulp-tans (M3), 2 vulp-cm (M5), 3 vulp-lz (M4), 4 vulp-stl (binary STL meshes), 5 vulp-obj (OBJ meshes), 6 vulp-3mf (3MF models). Filters: 0 none, 1 delta, 2 shuffle, 3 bcj-x86, 4 bcj-arm64,
 6 segmented (M3). The writer also deduplicates content-defined segments across chunks (M4). The codecs are
 the C extension _vulp (vulp/vulp.c, built by build_vulp.py); without it, decoding falls back to the pure-Python
 reference vulp_ref.py (slow, same results). The writer picks a filter per chunk with an integer cost estimate over a
@@ -54,8 +54,8 @@ def _trace(message:str):
 
 MAGIC = b"VFA2"
 END_MAGIC = b"/VFA2"
-SPEC_VERSION = 6            # the VFA2.md revision this code writes (2 = M3: tANS + filters, 3 = M4: vulp-lz + dedup,
-                            # 4 = M5: vulp-cm, 5: vulp-stl, 6: vulp-obj)
+SPEC_VERSION = 7            # the VFA2.md revision this code writes (2 = M3: tANS + filters, 3 = M4: vulp-lz + dedup,
+                            # 4 = M5: vulp-cm, 5: vulp-stl, 6: vulp-obj, 7: vulp-3mf)
 READER_VERSION = 1          # archives whose min_reader_version is above this are refused
 
 HDR = struct.Struct("<4sHHHIIBBBBII16s")      # magic, header_size, spec_version, min_reader, required, optional,
@@ -102,13 +102,14 @@ class Codec:
     def __init__(self, cid, name, encode=None, decode=None):
         self.id, self.name, self.encode, self.decode = cid, name, encode, decode
 
-NATIVE_API = 6                               # vulp.h VULP_VERSION this code needs (2: vulp-lz, cdc; 3: optimal parser;
-                                             # 4: vulp-cm; 5: vulp-stl; 6: vulp-obj)
+NATIVE_API = 7                               # vulp.h VULP_VERSION this code needs (2: vulp-lz, cdc; 3: optimal parser;
+                                             # 4: vulp-cm; 5: vulp-stl; 6: vulp-obj; 7: vulp-3mf)
 NATIVE_PROBLEM = ""                          # why the C extension is not used, if it is not
 try:
     import _vulp as _native                  # C codec core (build_vulp.py)
     if getattr(_native, "VERSION", 0) < NATIVE_API or not all(hasattr(_native, f) for f in ("lz_encode", "lz_decode", "cdc", "cm_encode", "cm_decode",
-                                                                                           "stl_probe", "stl_encode", "stl_decode", "obj_encode", "obj_decode")):
+                                                                                           "stl_probe", "stl_encode", "stl_decode", "obj_encode", "obj_decode",
+                                                                                           "deflate", "deflate_find")):
         # a module built from older sources (e.g. left over from M3): never call into it half-way
         NATIVE_PROBLEM = (f"the _vulp extension at {getattr(_native, '__file__', '?')} is out of date (API "
                           f"{getattr(_native, 'VERSION', 0)}, need {NATIVE_API}); rebuild it with: python build_vulp.py")
@@ -217,7 +218,7 @@ def _stl_decode(params, data, raw_size):
     return _vulp_call(_native.stl_decode, data, raw_size, dec, prefix, triangles)
 
 OBJ_MODEL, OBJ_MAXRAW = 1, 1 << 28           # vulp-obj params: model (1)
-OBJ_MIN, OBJ_SOLID_MIN = 1 << 12, 1 << 14    # writer: smallest OBJ file worth its own chunk, and with --solid, where
+OBJ_MIN, OBJ_SOLID_MIN = 1 << 12, 1 << 14    # writer: smallest OBJ (or 3MF) file worth its own chunk, and with --solid, where
                                              # small ones do better together
 OBJ_CHUNK = 1 << 26                          # writer: largest OBJ file for vulp-obj (it cannot be cut)
 OBJ_MIN_GAIN_PCT = 1                         # writer: vulp-obj must write >= 1% less than vulp-lz; vulp-cm must beat it by as much
@@ -238,7 +239,69 @@ def _obj_decode(params, data, raw_size):
                        "Use a newer VFA.")
     if len(params) != 1: raise VFAError(f"vulp-obj parameters must be 1 byte, not {len(params)}")
     if raw_size > OBJ_MAXRAW: raise VFAError("vulp-obj chunk is too large")
+    if bytes(data[5:6]) != b"\0": raise VFAError("vulp-obj chunk does not hold OBJ text")      # 1: the XML of vulp-3mf
     return _vulp_call(_native.obj_decode, data, raw_size)
+
+MF_MODEL, MF_MAXRAW, MF_MAXTEXT = 1, 1 << 28, 1 << 28    # vulp-3mf params: model (1)
+MF_HEAD, MF_PART = struct.Struct("<III"), struct.Struct("<BII")      # parts, sizes of the two streams; one part
+MF_STREAM = struct.Struct("<BBI")            # coder, params length, coded length (then the params and the coded bytes)
+MF_TEXT = 0x80                               # part method flag: from the model text, not from the rest
+MF_METHODS = frozenset((*range(0x01, 0x0A), *range(0x11, 0x1A), *range(0x22, 0x2B)))     # what _native.deflate can do
+MF_CHUNK = 1 << 26                           # writer: largest 3MF file for vulp-3mf (it cannot be cut)
+MF_MIN_PART = 64                             # smallest deflate stream that may be unpacked (starting a compressor takes time)
+
+def mf_text_limit(raw_size: int) -> int:
+    """The most a vulp-3mf chunk of raw_size bytes may hold unpacked: a small file must not unpack to gigabytes."""
+    return min(MF_MAXTEXT, 16 * raw_size + (1 << 16))
+
+def mf_model_bytes(raw_size: int, tbits: int = CM_MAXBITS) -> int:
+    """The most memory one vulp-3mf encoder or decoder can use for a chunk of raw_size bytes, besides the chunk: both
+    unpacked streams (twice in the encoder), and one coder at a time."""
+    n = mf_text_limit(raw_size)
+    return 3 * n + max(cm_model_bytes(tbits), obj_model_bytes(n))
+
+def is_3mf(path, head) -> bool:
+    """A 3MF model (a ZIP file), by its name and its first bytes."""
+    return str(path).lower().endswith(".3mf") and bytes(head[:4]) == b"PK\3\4"
+
+def _mf_stream(data, pos, size, text):
+    """Decode one stream of a vulp-3mf payload at pos: (bytes, position after it)."""
+    if len(data) - pos < MF_STREAM.size: raise VFAError("vulp-3mf data is cut short")
+    cid, plen, n = MF_STREAM.unpack_from(data, pos); pos += MF_STREAM.size
+    if len(data) - pos < plen + n: raise VFAError("vulp-3mf data is cut short")
+    params = bytes(data[pos:pos + plen]); pos += plen; body = bytes(data[pos:pos + n]); pos += n
+    if cid == CODER_OBJ and text:
+        if params != bytes((OBJ_MODEL,)) or body[5:6] != b"\1": raise VFAError("vulp-3mf model text has unknown parameters")
+        return _vulp_call(_native.obj_decode, body, size), pos
+    if cid not in (0, CODER_CM, CODER_LZ): raise VFAError(f"vulp-3mf data uses coder {cid}, which is not allowed there")
+    return CODERS[cid].decode(params, body, size), pos
+
+def _mf_decode(params, data, raw_size):
+    if len(params) < 1: raise VFAError("vulp-3mf parameters are missing")
+    if params[0] != MF_MODEL:
+        raise VFAError(f"vulp-3mf model {params[0]} is not implemented by this reader (VFA2 spec {SPEC_VERSION}). "
+                       "Use a newer VFA.")
+    if len(params) != 1: raise VFAError(f"vulp-3mf parameters must be 1 byte, not {len(params)}")
+    if raw_size > MF_MAXRAW: raise VFAError("vulp-3mf chunk is too large")
+    if len(data) < MF_HEAD.size: raise VFAError("vulp-3mf data is cut short")
+    data = memoryview(data); count, nrest, ntext = MF_HEAD.unpack_from(data); pos = MF_HEAD.size
+    if nrest + ntext > mf_text_limit(raw_size): raise VFAError("vulp-3mf data unpacks to too much")
+    if count * MF_PART.size > len(data) - pos: raise VFAError("vulp-3mf data is cut short")
+    parts = list(MF_PART.iter_unpack(data[pos:pos + count * MF_PART.size])); pos += count * MF_PART.size
+    # every sum is checked before anything is decoded
+    left = [nrest, ntext]; total = 0
+    for how, n, packed in parts:
+        if how and how & ~MF_TEXT not in MF_METHODS: raise VFAError(f"vulp-3mf part has unknown method {how}")
+        if not n or (packed < MF_MIN_PART if how else packed != n): raise VFAError("vulp-3mf part has impossible sizes")
+        left[how >> 7] -= n; total += packed
+    if left != [0, 0] or total != raw_size: raise VFAError("vulp-3mf parts do not add up")
+    rest, pos = _mf_stream(data, pos, nrest, False); text, pos = _mf_stream(data, pos, ntext, True)
+    if pos != len(data): raise VFAError("vulp-3mf data has trailing bytes")
+    src = (memoryview(rest), memoryview(text)); at = [0, 0]; out = bytearray()
+    for how, n, packed in parts:
+        k = how >> 7; b = src[k][at[k]:at[k] + n]; at[k] += n
+        out += _vulp_call(_native.deflate, b, how & ~MF_TEXT, packed) if how else b
+    return bytes(out)
 
 def _filter_codec(fid, name):
     """Filters in this revision are size-preserving bijections; params are the filter's own bytes (VFA2.md)."""
@@ -250,11 +313,13 @@ CODERS: Dict[int, Codec] = {0: Codec(0, "stored", _stored_encode, _stored_decode
                             2: Codec(2, "vulp-cm", _cm_encode, _cm_decode),
                             3: Codec(3, "vulp-lz", _lz_encode, _lz_decode),
                             4: Codec(4, "vulp-stl", None, _stl_decode),      # written by Writer2(stl=True) only
-                            5: Codec(5, "vulp-obj", None, _obj_decode)}      # written by Writer2(obj=True) only
+                            5: Codec(5, "vulp-obj", None, _obj_decode),      # written by Writer2(obj=True) only
+                            6: Codec(6, "vulp-3mf", None, _mf_decode)}       # written by Writer2(mf=True) only
 CODER_CM = 2
 CODER_LZ = 3
 CODER_STL = 4
 CODER_OBJ = 5
+CODER_3MF = 6
 FILTERS: Dict[int, Codec] = {0: _filter_codec(0, "none"), 1: _filter_codec(1, "delta"), 2: _filter_codec(2, "shuffle"),
                              3: _filter_codec(3, "bcj-x86"), 4: _filter_codec(4, "bcj-arm64")}
 SEGMENTED = 6
@@ -524,18 +589,68 @@ def _encode_stl_chunk(raw, prefix, triangles, coder, filt, level):
     info = {**info, "why": f"binary STL, but vulp-stl gave {len(payload)} B; {info.get('why', '')}"}
     return _encode_chunk(raw, coder, fid, fp, level, info)
 
+def _mesh_wins(payload, other) -> bool:
+    """Whether a mesh coder's payload (with 1 byte of parameters) is to be kept over what _encode_chunk returned."""
+    other_w = len(other[4]) + (2 + len(other[1]) + len(other[3]) if other[1] or other[3] else 0); w = len(payload) + 3
+    if other[2] == CODER_CM: return other_w * 100 > w * (100 - OBJ_MIN_GAIN_PCT)       # vulp-cm unpacks about 10x slower
+    return w * 100 <= other_w * (100 - OBJ_MIN_GAIN_PCT)
+
 def _encode_obj_chunk(raw, coder, filt, level):
     """Encode an OBJ file with vulp-obj, or as an ordinary chunk of `coder` if that does not pay off. A pure worker
     operation like _encode_chunk."""
     fid, fp, info = route(raw, None, CODER_LZ) if filt is None else (*filt, {"why": "forced (--filter)"})
     payload = _native.obj_encode(raw); other = _encode_chunk(raw, coder, fid, fp, level, info)
     if payload is None: return other
-    other_w = len(other[4]) + (2 + len(other[1]) + len(other[3]) if other[1] or other[3] else 0); w = len(payload) + 3
-    if other[2] == CODER_CM: keep = other_w * 100 > w * (100 - OBJ_MIN_GAIN_PCT)       # vulp-cm unpacks about 10x slower
-    else: keep = w * 100 <= other_w * (100 - OBJ_MIN_GAIN_PCT)
+    keep = _mesh_wins(payload, other)
     sizes = f"vulp-obj {len(payload)} B, {CODERS[other[2]].name} {len(other[4])} B"
     if keep: return 0, b"", CODER_OBJ, bytes((OBJ_MODEL,)), payload, {"why": f"OBJ model; {sizes}: kept vulp-obj"}
     return (*other[:5], {**(other[5] or {}), "why": f"OBJ model, but {sizes}; {(other[5] or {}).get('why', '')}"})
+
+def _mf_split(raw):
+    """Take a 3MF file apart: (parts, rest, model text), or None if none of its deflate streams can be made again
+    exactly. Anything odd about the ZIP structure only means that those bytes are kept as they are."""
+    import zipfile
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as z: members = sorted(z.infolist(), key=lambda m: m.header_offset)
+    except Exception: return None                         # the zipfile module raises all sorts on damaged files
+    parts = []; streams = (bytearray(), bytearray()); mv = memoryview(raw); done = 0; room = mf_text_limit(len(raw)) - len(raw)
+
+    def plain(end):
+        nonlocal done
+        if end > done: parts.append((0, end - done, end - done)); streams[0].extend(mv[done:end]); done = end
+    for m in members:
+        a = m.header_offset
+        if m.compress_type != zipfile.ZIP_DEFLATED or m.flag_bits & 1 or m.compress_size < MF_MIN_PART or a < done or a + 30 > len(raw): continue
+        a += 30 + sum(struct.unpack_from("<HH", raw, a + 26)); b = a + m.compress_size
+        if b > len(raw): continue
+        d = zlib.decompressobj(-15)
+        try: text = d.decompress(mv[a:b], max(1, room))
+        except zlib.error: continue
+        if not text or not d.eof or d.unused_data or len(text) > room: continue
+        how = _native.deflate_find(text, mv[a:b])
+        if not how: continue
+        k = m.filename.lower().endswith(".model"); plain(a); room -= len(text)
+        parts.append((how | (MF_TEXT if k else 0), len(text), b - a)); streams[k].extend(text); done = b
+    if not parts: return None
+    plain(len(raw))
+    return parts, bytes(streams[0]), bytes(streams[1])
+
+def _encode_3mf_chunk(raw, coder, filt, level):
+    """Encode a 3MF file with vulp-3mf, or as an ordinary chunk of `coder` if that does not pay off. A pure worker
+    operation like _encode_chunk."""
+    fid, fp, info = route(raw, None, CODER_LZ) if filt is None else (*filt, {"why": "forced (--filter)"})
+    other = _encode_chunk(raw, coder, fid, fp, level, info); split = _mf_split(raw)
+    if split is None: return (*other[:5], {**(other[5] or {}), "why": f"3MF model that cannot be unpacked and remade; {(other[5] or {}).get('why', '')}"})
+    parts, rest, text = split; payload = bytearray(MF_HEAD.pack(len(parts), len(rest), len(text)) + b"".join(MF_PART.pack(*p) for p in parts)); names = []
+    for data in (rest, text):
+        best = _encode_chunk(data, coder, 0, b"", level) if data else (0, b"", 0, b"", b"", None)
+        mesh = _native.obj_encode(data, 1) if data and data is text else None
+        cid, cparams, body = (CODER_OBJ, bytes((OBJ_MODEL,)), mesh) if mesh is not None and _mesh_wins(mesh, best) else best[2:5]
+        payload += MF_STREAM.pack(cid, len(cparams), len(body)) + cparams + body; names.append(CODERS[cid].name)
+    payload = bytes(payload); made = sum(1 for p in parts if p[0])
+    sizes = f"vulp-3mf {len(payload)} B ({made} streams unpacked, model text {names[1]}), {CODERS[other[2]].name} {len(other[4])} B"
+    if _mesh_wins(payload, other): return 0, b"", CODER_3MF, bytes((MF_MODEL,)), payload, {"why": f"3MF model; {sizes}: kept vulp-3mf"}
+    return (*other[:5], {**(other[5] or {}), "why": f"3MF model, but {sizes}; {(other[5] or {}).get('why', '')}"})
 
 # ---------------------------------------------------------------- writer
 
@@ -552,7 +667,8 @@ class Writer2:
                  kdf: Tuple[int, int, int] = (3, 256 * 1024, 4), use_scrypt: bool = False,
                  header_extra: bytes = b"", min_reader: int = 1, required_extra: int = 0, cdc: bool = False,
                  progress: Optional[Callable[[int], None]] = None, executor=None, max_pending: int = 1,
-                 base: "Optional[Archive2]" = None, stl: bool = False, obj: bool = False):
+                 base: "Optional[Archive2]" = None, stl: bool = False, obj: bool = False,
+                 mf: bool = False):
         """coder: 0 stored, 1 vulp-tans. filt: a filter id, an (id, params) tuple, or None = choose per chunk
         (classify(); needs a real coder). A chunk the coder cannot shrink is stored instead.
         header_extra / min_reader / required_extra exist so tests can write what a future VFA would.
@@ -561,10 +677,12 @@ class Writer2:
         must stay open until close(). Encryption follows base (password and kdf are not used).
         stl: put binary STL files into chunks of their own, coded with vulp-stl where that is smaller (coder must be
         vulp-lz or vulp-cm, which code the rest).
-        obj: the same for OBJ files with vulp-obj."""
+        obj: the same for OBJ files with vulp-obj.
+        mf: the same for 3MF files with vulp-3mf."""
         if obj and coder not in (CODER_LZ, CODER_CM): raise ValueError("obj needs coder vulp-lz or vulp-cm")
+        if mf and coder not in (CODER_LZ, CODER_CM): raise ValueError("mf needs coder vulp-lz or vulp-cm")
         if stl and coder not in (CODER_LZ, CODER_CM): raise ValueError("stl needs coder vulp-lz or vulp-cm")
-        self.stl = stl; self.obj = obj
+        self.stl = stl; self.obj = obj; self.mf = mf
         if not (1 << 12) <= chunk_size <= MAX_CHUNK: raise ValueError("chunk_size must be 4 KiB .. 1 GiB")
         if coder not in CODERS or CODERS[coder].encode is None: raise ValueError(f"coder {coder} cannot encode")
         if isinstance(filt, int): filt = (filt, b"")
@@ -735,7 +853,7 @@ class Writer2:
 
     def _chunk(self, raw, mesh=None) -> int:
         """Write raw as a chunk, unless it is stored already; returns its index. mesh: (function, arguments) for a
-        chunk with a mesh coder of its own: _encode_stl_chunk or _encode_obj_chunk."""
+        chunk with a mesh coder of its own: _encode_stl_chunk, _encode_obj_chunk or _encode_3mf_chunk."""
         h = hashlib.sha256(raw).digest() if self.dedup else None
         if h is not None and h in self.by_hash:
             idx = self.by_hash[h]
@@ -862,17 +980,17 @@ class Writer2:
             if self.progress: self.progress(len(data))
             prefix = 0
 
-    def _add_obj(self, e, src):
-        """If src is an OBJ file, store it as one chunk; else read nothing. As in _add_stl, a file that grows while it
-        is read is finished by add_file."""
+    def _add_whole(self, e, src, is_mesh, limit, encode):
+        """If src is a file for which is_mesh(path, first 4 KiB), store it as one chunk made by encode; else read
+        nothing. As in _add_stl, a file that grows while it is read is finished by add_file."""
         if not src.seekable(): return
         start = src.tell(); size = src.seek(0, os.SEEK_END) - start; src.seek(start)
-        if not (OBJ_SOLID_MIN if self.solid else OBJ_MIN) <= size <= min(self.cs, OBJ_CHUNK): return
+        if not (OBJ_SOLID_MIN if self.solid else OBJ_MIN) <= size <= min(self.cs, limit): return
         head = src.read(1 << 12); src.seek(start)
-        if not is_obj(e["path"], head): return
+        if not is_mesh(e["path"], head): return
         data = src.read(size)
         if not data: return
-        self._mesh_part(e, data, _encode_obj_chunk)
+        self._mesh_part(e, data, encode)
         if self.progress: self.progress(len(data))
 
     def add_file(self, path, mode, mtime, src, meta=None, piece: int = 1 << 20, mtime_ns=None) -> int:
@@ -883,7 +1001,8 @@ class Writer2:
         if not self.solid and self.buf: self._flush()          # non-solid: every file starts a new chunk
         if isinstance(src, (bytes, bytearray, memoryview)): src = io.BytesIO(bytes(src))
         if self.stl: self._add_stl(e, src)
-        if self.obj: self._add_obj(e, src)
+        if self.obj: self._add_whole(e, src, is_obj, OBJ_CHUNK, _encode_obj_chunk)
+        if self.mf: self._add_whole(e, src, is_3mf, MF_CHUNK, _encode_3mf_chunk)
         if not self.cdc:
             while True:
                 b = src.read(piece)
@@ -1163,11 +1282,12 @@ class Archive2(vx.Extractable):
     # -- chunk access --
     def _decode_unit_bytes(self, sel_files) -> int:
         """Memory one decoder worker holds: the decoded chunk and its payload (never larger than the chunk), plus
-        the vulp-cm, vulp-stl or vulp-obj model when the archive has such chunks."""
+        the vulp-cm, vulp-stl, vulp-obj or vulp-3mf model when the archive has such chunks."""
         cm = any(c[3] == CODER_CM for c in self.chunks)
         stl = max((stl_model_bytes(c[1]) for c in self.chunks if c[3] == CODER_STL), default=0)
         obj = max((obj_model_bytes(c[1]) for c in self.chunks if c[3] == CODER_OBJ), default=0)
-        return max((2 * c[1] for c in self.chunks), default=0) + max(cm_model_bytes() if cm else 0, stl, obj)
+        mf = max((mf_model_bytes(c[1]) for c in self.chunks if c[3] == CODER_3MF), default=0)
+        return max((2 * c[1] for c in self.chunks), default=0) + max(cm_model_bytes() if cm else 0, stl, obj, mf)
 
     def _decode_chunk(self, i: int) -> bytes:
         """Decode one chunk without touching the shared LRU cache."""

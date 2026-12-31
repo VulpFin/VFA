@@ -970,13 +970,17 @@ class _ObjGroup:
 
 class _ObjTpl:
     """What a template is, from its text: 1 stands for a number, 2 for a minus sign and a number that counts back."""
-    def __init__(self, s):
+    def __init__(self, s, syntax=0):
         self.s = s; self.type = _LIT; self.nn = self.nc = self.k = self.tx = self.nx = 0; self.rel = False
         marks = [c for c in s if c in (1, 2)]; c = self.nn = len(marks)
         if not c: return
         N = marks[0]; m = bytes((N,)); self.rel = N == 2
         if len(set(marks)) > 1 or len(s) < 4 or c > 765 or (self.rel and s[0] not in b"fl"): _bad()
-        if s[:2] == b"l ":
+        if syntax:
+            t = s.lstrip(b" \t\r\n"); self.type = _ROWV if t[:8] == b"<vertex " and len(t) > 8 else _ROWF if t[:10] == b"<triangle " and len(t) > 10 else _LIT
+            self.nn = self.nc = 3; self.k = 1
+            if self.type == _LIT or c != 3 or N != 1 or s.count(b'"\1"') != 3: _bad()
+        elif s[:2] == b"l ":
             self.type = _ROWL; self.k = 1; self.nc = c
             if m + m in s[2:] or c > 255: _bad()
         elif s[:2] in (b"v ", b"v\t"):
@@ -1008,8 +1012,8 @@ class _OBJ:
         global _CM_TABLES
         if _CM_TABLES is None: _CM_TABLES = _cm_tables()
         self.p = p; self.n = n; nrec = int.from_bytes(p[:4], "little")
-        if nrec > n or p[4] > 3 or p[5]: _bad()
-        self.nrec = nrec; self.welded = p[4] & 1; self.rawn = p[4] >> 1; self.g = []
+        if nrec > n or p[4] > 3 or p[5] > 1: _bad()
+        self.syntax = p[5]; self.nrec = nrec; self.welded = p[4] & 1; self.rawn = p[4] >> 1; self.g = []
         for k in range(4):
             q = p[6 + 5 * k:11 + 5 * k]
             if q[4] > 8 or (k in (0, 2) and q[4] != 3): _bad()
@@ -1094,7 +1098,7 @@ class _OBJ:
                 t = self.num(40, min(a, 63), 0, 0)
                 if not 0 <= t <= len(tpl): _bad()
                 if t == len(tpl):
-                    T = _ObjTpl(self.text(0))
+                    T = _ObjTpl(self.text(0), self.syntax)
                     if (T.type == _ROWV and T.nn != 3 + self.g[3].nc) or (T.type == _ROWT and T.nn != self.g[1].nc): _bad()
                     tpl.append(T)
             if t >= len(tpl): _bad()
@@ -1382,17 +1386,22 @@ class _OBJ:
         return t.encode()
 
     def render(self):
-        out = bytearray(); at = [0] * 4; rows = [0] * 3; faces = iter(self.faces)
+        out = bytearray(); at = [0] * 4; rows = [0] * 3; faces = iter(self.faces); base = 0; after = False
         for T in self.rec:
             if T.type == _LIT: out += T.s
             else:
                 nums = []
+                if self.syntax and T.type == _ROWV and after: base = rows[0]; after = False
+                if T.type == _ROWF: after = True
                 if T.type >= _ROWF:
                     for c, v in enumerate(next(faces)[1]):
                         if T.rel:
                             w = c % T.k; v -= rows[0 if not w else 1 if w == T.tx else 2]
                             if v >= 0: _bad()
                             nums.append(b"%d" % v)
+                        elif self.syntax:
+                            if v < base: _bad()
+                            nums.append(b"%d" % (v - base))
                         else: nums.append(b"%d" % (v + 1))
                 else:
                     for c in range(T.nn): k = 3 if T.type == _ROWV and c >= 3 else T.type - _ROWV; nums.append(self.number(self.g[k], at[k])); at[k] += 1
@@ -1408,3 +1417,301 @@ def obj_decode(payload, n: int) -> bytes:
     if not 0 <= n <= OBJ_MAXRAW: raise ValueError("bad parameters")
     if len(p) < _OBJ_HEAD + 4: _bad()
     return _OBJ(p, n).run()
+
+# ---------------------------------------------------------------- deflate again (for vulp-3mf)
+# What vulp/vulp_zip.c does, which follows zlib and miniz decision by decision. Python's own zlib module will not do: other
+# builds of it (zlib-ng, for one) write other bytes. Slow (about 200 KB/s).
+
+_LBASE = (3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258)
+_LEXT = (0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0)
+_DBASE = (1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577)
+_DEXT = (0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13)
+_CLORDER = (16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15)
+_CLEXT = (0,) * 16 + (2, 3, 7)
+_FIXL = (8,) * 144 + (9,) * 112 + (7,) * 24 + (8,) * 8; _FIXD = (5,) * 32
+_ZCONF = (None, (4,4,8,4), (4,5,16,8), (4,6,32,32), (4,4,16,16), (8,16,32,32), (8,16,128,128), (8,32,128,256), (32,128,258,1024), (32,258,258,4096))
+_MZPROBES = (0, 1, 6, 32, 16, 32, 128, 256, 512, 768, 1500)
+_ZDIST = 32768 - 262
+
+def _ranges(base, ext, first, size):         # value - first -> the code whose range it is in
+    t = [0] * size
+    for k, b in enumerate(base):
+        for v in range(b, min(b + (1 << ext[k]), first + size)): t[v - first] = k
+    return t
+_LSYM = _ranges(_LBASE, _LEXT, 3, 256); _DSYM = _ranges(_DBASE, _DEXT, 1, 32768)
+
+def _codes(lens):
+    nxt = {}; k = 0; out = []
+    for b in range(1, 17): nxt[b] = k = (k + (lens.count(b - 1) if b > 1 else 0)) << 1
+    for b in lens:
+        if not b: out.append(0); continue
+        out.append(int(format(nxt[b], "0%db" % b)[::-1], 2)); nxt[b] += 1
+    return out
+
+class _Deflate:
+    def __init__(self, data, method):
+        self.d = data; self.n = len(data); self.out = bytearray(); self.bits = self.nb = 0
+        self.kind = method >> 4; self.level = method & 15; self.new()
+
+    def new(self): self.lf = [0] * 288; self.lf[256] = 1; self.df = [0] * 32; self.sym = []
+
+    def put(self, v, k):
+        self.bits |= v << self.nb; self.nb += k
+        while self.nb >= 8: self.out.append(self.bits & 255); self.bits >>= 8; self.nb -= 8
+
+    def align(self):
+        if self.nb: self.put(0, 8 - self.nb)
+
+    def add(self, ln, v):                    # ln 0: the literal v, else a match v bytes back
+        self.sym.append((ln, v))
+        if ln: self.lf[257 + _LSYM[ln - 3]] += 1; self.df[_DSYM[v - 1]] += 1
+        else: self.lf[v] += 1
+
+    def symbols(self, ll, dl):
+        lc = _codes(ll); dc = _codes(dl); put = self.put
+        for ln, v in self.sym:
+            if not ln: put(lc[v], ll[v]); continue
+            c = _LSYM[ln - 3]; put(lc[257 + c], ll[257 + c]); put(ln - _LBASE[c], _LEXT[c])
+            c = _DSYM[v - 1]; put(dc[c], dl[c]); put(v - _DBASE[c], _DEXT[c])
+        put(lc[256], ll[256])
+
+    def stored(self, a, n): self.align(); self.put(n & 65535, 16); self.put(~n & 65535, 16); self.out += self.d[a:a + n]
+
+    def runs(self, runs, order, cl):         # (code, extra) pairs that describe the code lengths
+        cc = _codes(cl)
+        for c in order: self.put(cl[c], 3)
+        for c, x in runs: self.put(cc[c], cl[c]); self.put(x, _CLEXT[c])
+
+    # ---- zlib
+    def zlengths(self, freq, elems, most, extra, base, fix):
+        """(code lengths, last symbol used, bits with them, bits with the fixed codes)"""
+        f = list(freq[:elems]) + [0] * (elems + 1); dep = [0] * (2 * elems + 1); dad = [0] * (2 * elems + 1); ln = [0] * (2 * elems + 1)
+        heap = [0] + [i for i in range(elems) if f[i]]; last = heap[-1] if len(heap) > 1 else -1; opt = stat = 0
+        while len(heap) < 3:
+            if last < 2: last += 1; i = last
+            else: i = 0
+            heap.append(i); f[i] = 1; opt -= 1
+            if fix: stat -= fix[i]
+        n = len(heap) - 1; less = lambda a, b: f[a] < f[b] or (f[a] == f[b] and dep[a] <= dep[b])
+        def down(k):
+            v = heap[k]; j = k * 2
+            while j <= n:
+                if j < n and less(heap[j + 1], heap[j]): j += 1
+                if less(v, heap[j]): break
+                heap[k] = heap[j]; k = j; j *= 2
+            heap[k] = v
+        for i in range(n // 2, 0, -1): down(i)
+        node = elems; done = []
+        while True:
+            a = heap[1]; heap[1] = heap[n]; n -= 1; down(1); b = heap[1]; done += [a, b]
+            f[node] = f[a] + f[b]; dep[node] = max(dep[a], dep[b]) + 1; dad[a] = dad[b] = node; heap[1] = node; node += 1; down(1)
+            if n < 2: break
+        done.reverse(); cnt = [0] * 17; over = 0            # done: from the root's children down
+        for s in done:
+            b = ln[dad[s]] + 1
+            if b > most: b = most; over += 1
+            ln[s] = b
+            if s > last: continue
+            cnt[b] += 1; x = extra[s - base] if s >= base else 0; opt += f[s] * (b + x)
+            if fix: stat += f[s] * (fix[s] + x)
+        if over:
+            while over > 0:
+                i = most - 1
+                while not cnt[i]: i -= 1
+                cnt[i] -= 1; cnt[i + 1] += 2; cnt[most] -= 1; over -= 2
+            left = [s for s in done if s <= last]
+            for i in range(most, 0, -1):
+                for _ in range(cnt[i]): s = left.pop(); opt += (i - ln[s]) * f[s]; ln[s] = i
+        return ln[:elems], last, opt, stat
+
+    def zruns(self, lens):
+        out = []; prev = -1; nxt = lens[0]; count = 0; most, least = (7, 4) if nxt else (138, 3)
+        for i in range(len(lens)):
+            cur = nxt; nxt = lens[i + 1] if i + 1 < len(lens) else -1; count += 1
+            if count < most and cur == nxt: continue
+            if count < least: out += [(cur, 0)] * count
+            elif cur:
+                if cur != prev: out.append((cur, 0)); count -= 1
+                out.append((16, count - 3))
+            else: out.append((17, count - 3) if count <= 10 else (18, count - 11))
+            count = 0; prev = cur; most, least = (138, 3) if not nxt else (6, 3) if cur == nxt else (7, 4)
+        return out
+
+    def zblock(self, a, b, final):
+        ll, l, o1, s1 = self.zlengths(self.lf, 286, 15, _LEXT, 257, _FIXL); dl, s, o2, s2 = self.zlengths(self.df, 30, 15, _DEXT, 0, _FIXD)
+        runs = self.zruns(ll[:l + 1]) + self.zruns(dl[:s + 1]); cf = [0] * 19
+        for c, _ in runs: cf[c] += 1
+        cl, _, o3, _ = self.zlengths(cf, 19, 7, _CLEXT, 0, None); c = 18
+        while c >= 3 and not cl[_CLORDER[c]]: c -= 1
+        opt = (o1 + o2 + o3 + 3 * (c + 1) + 24) >> 3; stat = (s1 + s2 + 10) >> 3; best = min(opt, stat)
+        if b - a + 4 <= best: self.put(final, 3); self.stored(a, b - a)
+        elif stat == best: self.put(2 + final, 3); self.symbols(_FIXL, _FIXD)
+        else:
+            self.put(4 + final, 3); self.put(l - 256, 5); self.put(s, 5); self.put(c - 3, 4)
+            self.runs(runs, _CLORDER[:c + 1], cl); self.symbols(ll, dl)
+        if final: self.align()
+        self.new()
+
+    def zinsert(self, s):
+        k = self.d[s:s + 3]
+        k = ((k[0] << 12) ^ (k[1] << 6) ^ k[2]) & 65535 if self.kind else ((k[0] << 10) ^ (k[1] << 5) ^ k[2]) & 32767
+        m = self.head.get(k, 0); self.prev[s & 32767] = m; self.head[k] = s
+        return m
+
+    def zmatch(self, s, m, best, at):
+        d = self.d; good, _, nice, chain = _ZCONF[self.level]; left = self.n - s; limit = max(s - _ZDIST, 0); most = min(left, 258); nice = min(nice, left)
+        if best >= good: chain >>= 2
+        if best >= most: return most, at
+        while True:
+            if d[m + best] == d[s + best] and d[m + best - 1] == d[s + best - 1] and d[m:m + best] == d[s:s + best]:
+                k = best + 1
+                while k < most and d[m + k] == d[s + k]: k += 1
+                at = m; best = k
+                if k >= nice: break
+            m = self.prev[m & 32767]; chain -= 1
+            if m <= limit or not chain: break
+        return best, at
+
+    def zlib(self):
+        d = self.d; n = self.n; s = a = at = 0; ln = 2; wait = False; full = (32768 if self.kind else 16384) - 1; lazy = _ZCONF[self.level][1]
+        self.head = {}; self.prev = [0] * 32768
+        while s < n:
+            m = self.zinsert(s) if n - s >= 3 else 0
+            if self.level <= 3:
+                ln = 2
+                if m and s - m <= _ZDIST: ln, at = self.zmatch(s, m, 2, at)
+                if ln >= 3:
+                    self.add(ln, s - at)
+                    if ln <= lazy and n - s - ln >= 3:
+                        for i in range(1, ln): self.zinsert(s + i)
+                    s += ln
+                else: self.add(0, d[s]); s += 1
+            else:
+                pl = ln; pa = at; ln = 2
+                if m and pl < lazy and s - m <= _ZDIST:
+                    ln, at = self.zmatch(s, m, pl, at)
+                    if ln == 3 and s - at > 4096: ln = 2
+                if pl >= 3 and ln <= pl:
+                    self.add(pl, s - 1 - pa)
+                    for i in range(1, pl - 1):
+                        if s + i + 3 <= n: self.zinsert(s + i)
+                    s += pl - 1; wait = False; ln = 2
+                else:
+                    if wait:
+                        self.add(0, d[s - 1])
+                        if len(self.sym) == full: self.zblock(a, s, 0); a = s
+                    wait = True; s += 1; continue
+            if len(self.sym) == full: self.zblock(a, s, 0); a = s
+        if wait: self.add(0, d[s - 1])
+        self.zblock(a, s, 1); return bytes(self.out)
+
+    # ---- miniz
+    def mlengths(self, f, most):
+        order = sorted((c, i) for i, c in enumerate(f) if c); n = len(order); ln = [0] * len(f); cnt = [0] * 600
+        if n == 1: cnt[1] = 1
+        elif n:
+            a = [c for c, _ in order]; a[0] += a[1]; root = 0; leaf = 2; M = 65535; a[0] &= M     # in place, as miniz does it
+            for x in range(1, n - 1):
+                if leaf >= n or a[root] < a[leaf]: v = a[root]; a[root] = x; root += 1
+                else: v = a[leaf]; leaf += 1
+                a[x] = v
+                if leaf >= n or (root < x and a[root] < a[leaf]): v = a[root]; a[root] = x; root += 1
+                else: v = a[leaf]; leaf += 1
+                a[x] = (a[x] + v) & M
+            a[n - 2] = 0
+            for x in range(n - 3, -1, -1): a[x] = a[a[x]] + 1
+            avail = 1; depth = 0; root = n - 2; x = n - 1
+            while avail > 0:
+                used = 0
+                while root >= 0 and a[root] == depth: used += 1; root -= 1
+                while avail > used: a[x] = depth; x -= 1; avail -= 1
+                avail = 2 * used; depth += 1
+            for v in a: cnt[v] += 1
+            cnt[most] += sum(cnt[most + 1:]); total = sum(cnt[i] << (most - i) for i in range(1, most + 1))
+            while total > 1 << most:
+                cnt[most] -= 1; total -= 1
+                for i in range(most - 1, 0, -1):
+                    if cnt[i]: cnt[i] -= 1; cnt[i + 1] += 2; break
+        for i in range(1, most + 1):
+            for _ in range(cnt[i]): ln[order.pop()[1]] = i
+        return ln
+
+    def mblock(self, a, total, now, dict_, final):
+        self.put(final, 1)
+        if total < 48: ll, dl = _FIXL, _FIXD; head = 2
+        else:
+            ll = self.mlengths(self.lf, 15); dl = self.mlengths(self.df, 15); l = 286; s = 30
+            while l > 257 and not ll[l - 1]: l -= 1
+            while s > 1 and not dl[s - 1]: s -= 1
+            runs = []; prev = 255; z = rep = 0
+            for c in ll[:l] + dl[:s] + [-1]:
+                if rep and (c != prev or rep == 6): runs += [(prev, 0)] * rep if rep < 3 else [(16, rep - 3)]; rep = 0
+                if z and (c or z == 138): runs += [(0, 0)] * z if z < 3 else [(17, z - 3)] if z <= 10 else [(18, z - 11)]; z = 0
+                if not c: z += 1
+                elif c == prev: rep += 1
+                elif c > 0: runs.append((c, 0))
+                prev = c
+            cf = [0] * 19
+            for c, _ in runs: cf[c] += 1
+            cl = self.mlengths(cf, 7); c = 19
+            while c > 4 and not cl[_CLORDER[c - 1]]: c -= 1
+            head = 16 + 3 * c + sum(cl[k] + _CLEXT[k] for k, _ in runs)
+        body = ll[256] + sum(x * y for x, y in zip(self.lf[:256], ll)) + sum(self.lf[257 + i] * (ll[257 + i] + _LEXT[i]) for i in range(29)) \
+            + sum(self.df[i] * (dl[i] + _DEXT[i]) for i in range(30))
+        if total and now - a <= dict_ and ((self.nb + head + body) >> 3) + 1 >= total: self.put(0, 2); self.stored(a, total)
+        else:
+            if total < 48: self.put(1, 2)
+            else: self.put(2, 2); self.put(l - 257, 5); self.put(s - 1, 5); self.put(c - 4, 4); self.runs(runs, _CLORDER[:c], cl)
+            self.symbols(ll, dl)
+        if final: self.align()
+        self.new()
+
+    def miniz(self):
+        d = self.d; n = self.n; s = a = fill = dic = sl = sat = slit = total = 0; nc = 1; nf = 8; head = [0] * 32768; prev = [0] * 32768
+        P = _MZPROBES[self.level]; P = (1 + (P + 2) // 3, 1 + ((P >> 2) + 2) // 3)
+        def rec(ln, v):
+            nonlocal nc, nf, total
+            self.add(ln, v); total += ln or 1; nc += 3 if ln else 1; nf -= 1
+            if not nf: nf = 8; nc += 1
+        while s < n:
+            while fill < n and fill - s < 258:
+                if fill >= 2:
+                    i = fill - 2; h = ((d[i] << 10) ^ (d[i + 1] << 5) ^ d[fill]) & 32767; prev[i & 32767] = head[h]; head[h] = i & 65535
+                fill += 1
+            look = fill - s; dic = min(dic, 32768 - look); ln = sl or 2; at = 0; move = 1; c = i = s & 32767; probes = P[ln >= 32]
+            while look > ln:
+                found = back = 0
+                while not found:
+                    probes -= 1
+                    if not probes: break
+                    for _ in range(3):
+                        q = prev[i]; back = (s - q) & 65535
+                        if not q or back > dic: found = 2; break
+                        i = q & 32767
+                        if d[s - back + ln] == d[s + ln] and d[s - back + ln - 1] == d[s + ln - 1]: found = 1; break
+                if found != 1 or not back: break
+                m = s - back; k = 0
+                if d[m:m + ln] == d[s:s + ln]:
+                    k = ln
+                    while k < look and d[s + k] == d[m + k]: k += 1
+                if k > ln: at = back; ln = k
+            if (ln == 3 and at >= 8192) or c == at: at = ln = 0
+            if sl:
+                if ln > sl:
+                    rec(0, slit)
+                    if ln >= 128: rec(ln, at); sl = 0; move = ln
+                    else: slit = d[s]; sat = at; sl = ln
+                else: rec(sl, sat); move = sl - 1; sl = 0
+            elif not at: rec(0, d[s])
+            elif self.level <= 3 or ln >= 128: rec(ln, at); move = ln
+            else: slit = d[s]; sat = at; sl = ln
+            s += move; dic = min(dic + move, 32768)
+            if nc > 65528 or (total > 31744 and (nc * 115) >> 7 >= total): self.mblock(a, total, s, dic, 0); a += total; total = 0; nc = 1; nf = 8
+        self.mblock(a, total, s, dic, 1); return bytes(self.out)
+
+def deflate(data, method: int, size: int) -> bytes:
+    kind = method >> 4; level = method & 15
+    if not 0 <= kind <= 2 or not (2 if kind == 2 else 1) <= level <= (10 if kind == 2 else 9) or len(data) > 1 << 28 or size < 0: raise ValueError("bad parameters")
+    z = _Deflate(bytes(data), method); out = z.miniz() if kind == 2 else z.zlib()
+    if len(out) != size: _bad()
+    return out
