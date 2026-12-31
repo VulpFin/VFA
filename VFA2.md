@@ -1,11 +1,11 @@
-# VFA2 container format: spec revision 5
+# VFA2 container format: spec revision 6
 
 VFA2 is VFA's chunked container. Revision 1 (M1) defined the container with the single coder `stored`. Revision 2
 (M3) added the `vulp-tans` coder, four filters, the `segmented` filter and the ROUTING record. Revision 3 (M4) adds
 the `vulp-lz` coder (LZ77 with a local and a long-range match finder, tANS-coded streams) and, in the writer,
 content-defined dedup across chunks. Revision 4 (M5) adds the `vulp-cm` coder (bit-wise context mixing), an opt-in
-maximum-compression tier that decodes about 100× slower than vulp-lz. **Revision 5 adds the `vulp-stl` coder for
-binary STL models.** The container itself is unchanged since
+maximum-compression tier that decodes about 100× slower than vulp-lz. Revision 5 adds the `vulp-stl` coder for
+binary STL models. **Revision 6 adds the `vulp-obj` coder for OBJ models.** The container itself is unchanged since
 revision 1: an older reader opens a newer archive and refuses, by name, exactly the chunks whose coder or filter it
 lacks. Dedup needs no reader support at all; it is expressed with ordinary index extents.
 
@@ -98,6 +98,7 @@ Decoding a chunk: decrypt (if encrypted) → coder decode → inverse filter →
 | 2 | vulp-cm | u8 model (1), u8 table bits (16..24) | M5: see *vulp-cm*. Opt-in (`--method cm`) |
 | 3 | vulp-lz | none | M4: see *vulp-lz*. The writer's default. |
 | 4 | vulp-stl | u8 model (1), u8 decimals (0..5), u8 prefix, u32 triangles | Revision 5: see *vulp-stl*. Used with `--method cm` or `--stl on` |
+| 5 | vulp-obj | u8 model (1) | Revision 6: see *vulp-obj*. Used with `--method cm` or `--obj on` |
 
 **Filters** (all size-preserving bijections in this revision: filtered size = `raw_size`):
 
@@ -379,6 +380,60 @@ mixer as in vulp-cm. Walks along the open edges of a vertex stop after 64 steps,
 **Cost:** about 8–20 MB/s in both directions. Memory: up to 64 MiB of tables, plus 10–20 bytes per triangle for an
 ordinary closed model, and at most 480 bytes per triangle (320 MiB for a 64 MiB chunk) if no triangles share anything.
 
+### vulp-obj (coder 5)
+
+For a chunk that holds one whole Wavefront OBJ file: text with a line per vertex position (`v`), texture coordinate
+(`vt`), normal (`vn`) and face (`f`). The output is exact, byte for byte, whatever the text is. The coder takes any bytes
+except 1 and 2; the writer leaves a file with those to the other coders.
+
+**Params:** u8 model = 1, described here. A reader refuses any other model by number, and any other length. `raw_size`
+must be at most 2^28. The writer uses filter 0 with this coder.
+
+**Payload:** a 26-byte header, then one arithmetic-coded bit stream with the coder of vulp-cm (12-bit probabilities, 4
+flush bytes; it must be used up exactly).
+
+| offset | field | rule |
+|---|---|---|
+| 0 | u32 lines | at most `raw_size`. A line ends with its `\n`; the last one may lack it. |
+| 4 | u8 flags | bit 0: no two vertices are equal. Bit 1: normals are not unit vectors. Others 0. |
+| 5 | u8 | 0 |
+| 6 | 4 × number format | positions, texture coordinates, normals, further numbers on `v` lines (colours, w) |
+
+A number format is u8 kind, u8 decimals, u8 zeros, u8 style, u8 numbers per line (at most 8; 3 for positions and normals):
+
+| kind | a number is stored as | rule |
+|---|---|---|
+| 0 fixed | integer × 10^−(decimals − zeros) | always `decimals` digits after the point, the last `zeros` of them 0; decimals ≤ 18, style 0 |
+| 1 free | integer × 10^−decimals | no zeros at the end; style 0, or 128: whole numbers end in `.0`; zeros 0 |
+| 2 f32 | the bits of an f32 | style 0: printed as `%f`; 1..17: as `%.<n>g`; 18: as the shortest text of the same f64; + 128 as above; decimals and zeros 0 |
+
+A number that its format would not print exactly as it stands in the file is an *exception*, stored as text (at most 64
+characters). So the choice of formats affects the size, never the result.
+
+**Model 1.** The normative definition is `vulp/vulp_obj.c`. `vulp_ref.py` has a transcription of the decoder; the test
+harness requires the two to agree, on damaged payloads too. How the encoder splits lines and picks formats is not part of
+the format. Everything starts empty in every chunk. The stream holds, in this order:
+1. *Lines.* Each line refers to a template: the line's text with a byte 1 in place of each number (a byte 2 for a minus
+   sign and a number that counts back from the last row, in faces and `l` lines). Templates are predicted from the lines before. A new
+   one is followed by its text. A template without such bytes is a line of plain text, such as a comment or `usemtl`.
+   The others must be well-formed `v`, `vt`, `vn`, `f` or `l` lines; all corners of a face have the same form.
+2. *Faces*, and lines through vertices (`l`), in file order. A corner is a new vertex or a known one, found as in
+   vulp-stl among the far ends of open edges, the last faces and the next numbers. The position of a new vertex follows
+   at once, predicted from the corners already known and the face across the shared edge. Texture coordinates and
+   normals are first looked for at the face across the edge, then at the vertex, then at the next unused number; a
+   new texture coordinate's value follows at once.
+3. *Positions and texture coordinates that no face uses*, then the further numbers on `v` lines, each predicted from the
+   rows before.
+4. *Normals*, predicted from the finished shape: the sum of the unit normals of the faces that use the normal, weighted by
+   the angle at the corner or equally, or of all faces at the vertex; whichever has worked best lately. The third
+   component follows from the unit length. A normal can also equal an earlier one.
+
+The number of open edges is at most `raw_size / 16 + 1024`; further edges are not remembered. Walks along the open edges
+of a vertex stop after 64 steps, so no input makes decoding slow.
+
+**Cost:** about 10–14 MB/s of text in both directions. Memory: up to 48 MiB of tables, plus at most 12 bytes per byte of
+text (about 5 for an ordinary model).
+
 ## Writer behaviour (vfa.py / Writer2)
 
 - **Non-solid** (default): each file starts a new chunk; files larger than the chunk size are split.
@@ -409,6 +464,12 @@ ordinary closed model, and at most 480 bytes per triangle (320 MiB for a 64 MiB 
   `--solid`, cut between triangles at the chunk size or 64 MiB, whichever is smaller. A chunk keeps vulp-stl only if that
   writes at least 1% less than vulp-lz; otherwise it is coded like any other chunk. A part whose content-defined
   segments are at least half stored already is deduplicated instead. Text STL files are treated as ordinary files.
+- **`--obj auto|on|off`** decides about vulp-obj in the same way: `auto` only with `--method cm`, `on` also with
+  `--method lz`. A file counts as OBJ if its name ends in `.obj` and its first 4 KiB hold no byte below 9 (compiled object
+  files are called `.obj` too). It gets one chunk of its own if it has at least 4 KiB (16 KiB with `--solid`, where small
+  files do better together) and at most 64 MiB or the chunk size, because it cannot be cut. Other files are coded as
+  before. vulp-obj is kept if it writes at least 1% less than vulp-lz. With `--method cm`, vulp-cm is kept instead where
+  it writes at least 1% less than vulp-obj, which happens with files of few faces or odd numbers.
 - **Filter:** `--filter auto` (default) or a forced filter (`none`, `delta:N`, `shuffle:K`, `bitshuffle:K`,
   `bcj-x86`, `bcj-arm64`). Auto routing:
   1. The chunk is cut into *units* at file boundaries: a file piece of 256 KiB or more is its own unit (split at
@@ -553,7 +614,7 @@ What `vfa a` (`Writer2(base=...)`) does:
 | `10e–111` | footer CRC32 |
 | `112–116` | `/VFA2` |
 
-## Known limits of revision 5
+## Known limits of revision 6
 
 - **vulp-lz is a zstd-class coder, not an LZMA-class one.** Its sequences are tANS-coded per stream with no context
   modelling, so on text it stays a few percent behind xz -9e (see BENCHMARKS.md). `--method cm` closes that gap
@@ -561,12 +622,14 @@ What `vfa a` (`Writer2(base=...)`) does:
 - **vulp-cm decodes as slowly as it encodes**, and needs as much memory (55 MiB at the default table size,
   220 MiB at `--level 7`+). It never helps already-compressed data (installers, media), which the writer then keeps
   on vulp-lz.
-- **vulp-stl covers binary STL only.** Other 3D formats (text STL, OBJ, FBX, GLB) use the ordinary coders.
+- **vulp-stl covers binary STL and vulp-obj covers OBJ only.** Other 3D formats (text STL, 3MF, FBX, GLB) use the ordinary
+  coders.
+- **vulp-obj gains little on numbers with 16 or 17 digits** that are not f32 values: it stores them as text.
 - **The `text` filter (id 5) is not implemented.** vulp-cm's word and column models cover what it was meant to do;
   it stays reserved.
 - **Small or sparse blocks fall back to RAW:** the TANS frequency table is stored densely up to the highest symbol
   present (≤ 256 entries, 1–2 bytes each), about 0.2% of a 128 KiB block.
 - **Append rewrites the file** (see *Appending*) and never reclaims the space of replaced files.
 - The container code (framing, index, CRCs) is Python; the codecs are C. Without the `_vulp` extension VFA2
-  decodes with `vulp_ref.py`, correctly but at roughly 1 MB/s (vulp-cm: a few KB/s; vulp-stl: about 20 KB/s).
+  decodes with `vulp_ref.py`, correctly but at roughly 1 MB/s (vulp-cm: a few KB/s; vulp-stl and vulp-obj: about 20 KB/s).
 - **Path/metadata rules are VFA1's:** see VFA1.md, "Reader guarantees", items 5–7.

@@ -878,9 +878,10 @@ def _collect_items(args, solid: bool):
     return items
 
 # ---------- Commands ----------
-def _use_stl(args, coder) -> bool:
+def _use_mesh(choice, coder) -> bool:
+    """--stl and --obj: on, or auto with --method cm."""
     import vfa2
-    return args.stl == "on" or (args.stl == "auto" and coder == vfa2.CODER_CM)
+    return choice == "on" or (choice == "auto" and coder == vfa2.CODER_CM)
 
 def _v2_settings(args):
     """The VFA2 compression options shared by create and append: (coder, filter, chunk size)."""
@@ -894,7 +895,8 @@ def _v2_settings(args):
     if coder == vfa2.CODER_CM:
         LOGGER.info(f"vulp-cm: maximum compression; each chunk keeps vulp-lz where CM does not win. CM chunks "
                     f"decode at about 1 MB/s and need about {13 << vfa2.cm_bits(args.level) >> 20} MiB to decode.")
-    if args.stl == "on" and coder not in (vfa2.CODER_LZ, vfa2.CODER_CM): raise SystemExit("--stl on needs --method lz or cm")
+    for name in ("stl", "obj"):
+        if getattr(args, name) == "on" and coder not in (vfa2.CODER_LZ, vfa2.CODER_CM): raise SystemExit(f"--{name} on needs --method lz or cm")
     try: filt = vfa2.parse_filter(args.filter)
     except ValueError as e: raise SystemExit(str(e))
     if coder == 0 and filt is None: filt = (0, b"")
@@ -904,29 +906,33 @@ def _v2_settings(args):
     chunk_size = 1 << args.chunk_exp
     return coder, filt, chunk_size
 
-def _largest_stl(items) -> int:
-    """Size of the largest binary STL file among items, for the memory estimate; 1 MiB stands for all smaller ones,
-    whose meshes need little next to the coder's tables."""
-    import vfa2
+def _largest_mesh(items, is_mesh, limit=None) -> int:
+    """Size of the largest file among items for which is_mesh(path, first 4 KiB, size), for the memory estimate; 1 MiB
+    stands for all smaller ones, whose meshes need little next to the coder's tables. limit: ignore larger files."""
     small = 1 << 20; sizes = []
     for path, st, et in items:
         if et == ET_SYMLINK and not LIN:                  # archived as the file it points to
             try: st = os.stat(path)
             except OSError: continue
         elif et != ET_FILE: continue
-        if st.st_size > small: sizes.append((st.st_size, str(path)))
+        if st.st_size > small and (limit is None or st.st_size <= limit): sizes.append((st.st_size, str(path)))
     for size, path in sorted(sizes, reverse=True):
         try:
-            with open(path, "rb") as f: head = f.read(vfa2.STL_HEADER)
+            with open(path, "rb") as f: head = f.read(1 << 12)
         except OSError: continue                          # reported when the file is added
-        if vfa2.stl_triangles(head, size): return size
+        if is_mesh(path, head, size): return size
     return small
 
 def _v2_workers(args, items, coder, chunk_size) -> int:
     """Worker threads for packing items within the memory budget."""
     import vfa2
     extra = vfa2.cm_model_bytes(vfa2.cm_bits(args.level)) if coder == vfa2.CODER_CM else 0
-    if _use_stl(args, coder): extra = max(extra, vfa2.stl_model_bytes(min(chunk_size, vfa2.STL_CHUNK, _largest_stl(items))))
+    if _use_mesh(args.stl, coder):
+        size = _largest_mesh(items, lambda path, head, size: vfa2.stl_triangles(head, size))
+        extra = max(extra, vfa2.stl_model_bytes(min(chunk_size, vfa2.STL_CHUNK, size)))
+    if _use_mesh(args.obj, coder):
+        limit = min(chunk_size, vfa2.OBJ_CHUNK); size = _largest_mesh(items, lambda path, head, size: vfa2.is_obj(path, head), limit)
+        extra = max(extra, vfa2.obj_model_bytes(min(limit, size)))
     workers = _parallel_workers(args.threads, chunk_size, args.max_ram_mib, enabled=coder != 0, extra_bytes=extra)
     if workers > 1:
         LOGGER.info(f"Parallel compression enabled: {workers} worker threads, up to {_parallel_pending(workers)} chunks in flight")
@@ -942,7 +948,7 @@ def _v2_write(f, items, args, settings, **kw):
     nfiles = 0; total = 0; t0 = time.time()
     with (ThreadPoolExecutor(max_workers=workers) if workers > 1 else nullcontext()) as executor:
         w = vfa2.Writer2(f, chunk_size=chunk_size, solid=args.solid, coder=coder, filt=filt,
-                         level=args.level, dedup=not args.no_dedup, cdc=not args.no_dedup, stl=_use_stl(args, coder),
+                         level=args.level, dedup=not args.no_dedup, cdc=not args.no_dedup, stl=_use_mesh(args.stl, coder), obj=_use_mesh(args.obj, coder),
                          progress=prog.update, executor=executor, max_pending=_parallel_pending(workers), **kw)
         for et, rel, st, meta in _scan_inputs(items, args):
             mode = st.st_mode & 0o7777; ns = st.st_mtime_ns
@@ -983,6 +989,7 @@ def cmd_create(args):
     if args.method in ("tans", "lz", "cm"): raise SystemExit(f"--method {args.method} is a VFA2 coder; add --format vfa2")
     if args.filter != "auto": raise SystemExit("--filter applies to --format vfa2 only")
     if args.stl != "auto": raise SystemExit("--stl applies to --format vfa2 only")
+    if args.obj != "auto": raise SystemExit("--obj applies to --format vfa2 only")
     if args.method is None: args.method = "zstd" if HAVE_ZSTD else "zlib"
     if args.method == "stored": args.method = "none"
     _check_exp("--block-exp", args.block_exp, 12); _check_exp("--solid-chunk-exp", args.solid_chunk_exp, 16)
@@ -1286,7 +1293,7 @@ def cmd_append_v2(c, args):
           + f"; {len(w.chunks) - old_chunks} new chunk(s), {len(w.entries)} entry(s) in total.")
 
 # append options that only VFA2 has, with their defaults: append to a VFA1 archive refuses them
-V2_APPEND_ONLY = {"filter": "auto", "stl": "auto", "chunk_exp": 26, "no_dedup": False, "solid": False, "solid_by": "none", "threads": 0,
+V2_APPEND_ONLY = {"filter": "auto", "stl": "auto", "obj": "auto", "chunk_exp": 26, "no_dedup": False, "solid": False, "solid_by": "none", "threads": 0,
                   "max_ram_mib": 0, "winmeta": False, "posixmeta": False, "xattrs": False, "acl": False,
                   "selinux": False, "sparse": False}
 
@@ -1401,6 +1408,10 @@ def build_argparser():
         sp.add_argument("--stl", choices=["auto", "on", "off"], default="auto",
                           help="VFA2: compress binary STL models with vulp-stl, about half the size of the other coders, unpacking "
                                "at about 10 MB/s; VFA versions without vulp-stl cannot unpack them. auto (default): only with --method cm")
+        sp.add_argument("--obj", choices=["auto", "on", "off"], default="auto",
+                          help="VFA2: compress OBJ models (.obj, up to 64 MiB or the chunk size) with vulp-obj, less than half the size of "
+                               "vulp-lz, unpacking at about 10 MB/s; VFA versions without vulp-obj cannot unpack them. auto (default): "
+                               "only with --method cm")
         sp.add_argument("--chunk-exp", type=int, default=26, dest="chunk_exp",
                           help="VFA2: chunk size as power of two (default 2^26 = 64 MiB, max 2^30)")
     def add_meta_options(sp):

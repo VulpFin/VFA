@@ -44,6 +44,10 @@ vfa c data.vfa ./data --format vfa2 --solid --method cm
 # the default method. VFA versions without this coder (2.0.0a4 and older) cannot extract those models.
 vfa c models.vfa ./models --format vfa2 --stl on
 
+# OBJ models: about a third of the size that vulp-lz gives, unpacking at about 10 MB/s. --method cm includes it; --obj on
+# adds it to the default method. VFA versions without this coder (2.0.0a4 and older) cannot extract those models.
+vfa c models.vfa ./models --format vfa2 --obj on
+
 # Add files to an existing archive (VFA1 or VFA2). In VFA2, a path that is already there is replaced.
 vfa a data.vfa ./more
 
