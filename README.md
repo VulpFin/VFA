@@ -60,6 +60,9 @@ vfa c models.vfa ./models --format vfa2 --ply on
 # Add files to an existing archive (VFA1 or VFA2). In VFA2, a path that is already there is replaced.
 vfa a data.vfa ./more
 
+# A long pack that may be interrupted (VFA2): run the same command again, and it continues
+vfa c big.vfa ./big --format vfa2 --checkpoint
+
 # Recovery data (VFA2): 5% extra, from which damage of about that size can be repaired. Older versions read the archive as usual.
 vfa c data.vfa ./data --format vfa2 --recovery 5
 vfa rr data.vfa 5          # add it to an existing archive, or change it; 0 removes it
@@ -151,13 +154,13 @@ contains a PyInstaller program. It appends a copy of the stub's PyInstaller cook
 - Cross-platform (Windows, Linux, macOS)
 - Parallel compression and extraction (`--threads`, automatic by default)
 - Viewer to browse, test, extract and create archives (`vfa_viewer`)
+- Checkpoint and restart for long packs (`--checkpoint`, VFA2)
 - Recovery data and repair (`--recovery`, `vfa rr`, `vfa r`; VFA2)
 
 ## Planned / Future Features
 - Drag and drop in the viewer, and adding to an existing archive from it
 - Built-in SFX creator (no need to manually append stub + archive)
 - Integration with cloud storage backends (e.g. S3, WebDAV)
-- Checkpoint/restart support for very large archives
 - Plugin system for new compression/encryption methods
 
 ---

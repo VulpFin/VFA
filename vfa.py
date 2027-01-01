@@ -951,7 +951,7 @@ def _v2_workers(args, items, coder, chunk_size) -> int:
         LOGGER.info(f"Parallel compression enabled: {workers} worker threads, up to {_parallel_pending(workers)} chunks in flight")
     return workers
 
-def _v2_write(f, items, args, settings, **kw):
+def _v2_write(f, items, args, settings, writer=None, **kw):
     """Write (or, with base=, append to) a VFA2 archive in f and close it. Returns the Writer2."""
     import vfa2
     coder, filt, chunk_size = settings
@@ -961,7 +961,7 @@ def _v2_write(f, items, args, settings, **kw):
                     notify=getattr(args, "on_progress", None))
     nfiles = 0; total = 0; t0 = time.time()
     with (ThreadPoolExecutor(max_workers=workers) if workers > 1 else nullcontext()) as executor:
-        w = vfa2.Writer2(f, chunk_size=chunk_size, solid=args.solid, coder=coder, filt=filt,
+        w = (writer or vfa2.Writer2)(f, chunk_size=chunk_size, solid=args.solid, coder=coder, filt=filt,
                          level=args.level, dedup=not args.no_dedup, cdc=not args.no_dedup, stl=_use_mesh(args.stl, coder), obj=_use_mesh(args.obj, coder),
                          mf=_use_mesh(getattr(args, "3mf"), coder), ply=_use_mesh(args.ply, coder),
                          progress=prog.update, executor=executor, max_pending=_parallel_pending(workers), **kw)
@@ -1007,6 +1007,7 @@ def cmd_create_v2(args):
     settings = _v2_settings(args)
     pw = get_password(args) if _wants_password(args) else None
     items = _collect_items(args, args.solid)
+    if args.checkpoint: return _create_checkpointed(items, args, settings, pw)
     if args.recovery and os.path.exists(args.output) and not os.path.isfile(args.output):
         raise SystemExit("--recovery needs an ordinary output file: the recovery data is put in front of the finished archive")
     with open(args.output, "w+b" if args.recovery else "wb") as f:
@@ -1015,11 +1016,45 @@ def cmd_create_v2(args):
         if args.recovery: _add_recovery(f, args.recovery)
     print(f"Created {args.output} (VFA2) with {len(w.entries)} entry(s), {len(w.chunks)} chunk(s). Solid={bool(args.solid)}")
 
+def _create_checkpointed(items, args, settings, pw):
+    """Create with --checkpoint: finished chunks are kept, so the same command goes on where this one was stopped."""
+    import vfa2
+    out = os.path.realpath(args.output); mine = []; w = None
+    if os.path.lexists(out) and not os.path.isfile(out): raise SystemExit("--checkpoint needs an ordinary output file")
+    for ext in ("", vfa2.CP_STORE, vfa2.CP_LOG, vfa2.CP_NEW):
+        try: mine.append(os.stat(out + ext))
+        except OSError: pass
+    kept = []
+    for it in items:                                      # the output can be inside a folder being packed
+        if it[2] == ET_FILE and any(os.path.samestat(it[1], s) for s in mine): LOGGER.warning(f"Skipping {it[0]}: it belongs to the archive being created")
+        else: kept.append(it)
+    def writer(_, **kw):
+        nonlocal w
+        w = vfa2.CheckpointWriter(out, **kw)
+        if w.n_saved: print(f"Continuing {args.output}: {w.n_saved} chunk(s), {human_bytes(w.store_end)}, are finished already", flush=True)
+        return w
+    try:
+        _v2_write(None, kept, args, settings, writer=writer, password=pw,
+                  kdf=(args.kdf_time or 3, args.kdf_mem_kib or 256 * 1024, args.kdf_parallel or 4))
+        if args.recovery: w.detach(args.recovery); _add_recovery(w.f, args.recovery)
+        try: w.commit()
+        except PermissionError as e: raise SystemExit(f"Cannot replace {args.output} (is it open in another program?): {e}")
+    except BaseException as e:
+        if w is not None:
+            w.release(); print(f"vfa: {args.output} is not finished. Run the same command again to continue.", file=sys.stderr)
+        if isinstance(e, KeyboardInterrupt): raise SystemExit(130)
+        if isinstance(e, OSError): raise SystemExit(f"vfa: error: {e}")        # a full disk, an unreadable file
+        raise
+    if w.damaged: LOGGER.warning(f"{w.damaged} saved chunk(s) were damaged and have been made again")
+    print(f"Created {args.output} (VFA2) with {len(w.entries)} entry(s), {len(w.chunks)} chunk(s). Solid={bool(args.solid)}"
+          + (f". {w.reused} chunk(s) ({human_bytes(w.reused_bytes)} of files) were finished before the interruption" if w.reused else ""))
+
 def cmd_create(args):
     if LOGGER.level >= VLog.LEVELS["trace"]: LOGGER.trace(f"cmd_create: dispatching format={args.format}")
     if args.format == "vfa2": return cmd_create_v2(args)
     if args.method in ("tans", "lz", "cm"): raise SystemExit(f"--method {args.method} is a VFA2 coder; add --format vfa2")
     if args.filter != "auto": raise SystemExit("--filter applies to --format vfa2 only")
+    if args.checkpoint: raise SystemExit("--checkpoint applies to --format vfa2 only")
     if args.recovery: raise SystemExit("--recovery applies to --format vfa2 only")
     if args.stl != "auto": raise SystemExit("--stl applies to --format vfa2 only")
     if args.obj != "auto": raise SystemExit("--obj applies to --format vfa2 only")
@@ -1580,6 +1615,9 @@ def build_argparser():
     ap_c.add_argument("--format", choices=["vfa1", "vfa2"], default="vfa1",
                       help="Container format (default vfa1; vfa2 is the new chunked format, see VFA2.md)")
     add_v2_options(ap_c)
+    ap_c.add_argument("--checkpoint", action="store_true",
+                      help="VFA2: save finished chunks next to the archive while packing. If it is interrupted, run the same command "
+                           "again to continue. Files are read again from the start, and changed ones are packed as they are then")
     ap_c.add_argument(
         "--level",
         type=int,
