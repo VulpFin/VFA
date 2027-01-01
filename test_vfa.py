@@ -2374,6 +2374,13 @@ def t_create(work, fmt):
               [w.tree.item(i, "text") for i in w.tree.get_children()] == ["docs", "docs (2)"] and w.output.get() == str(d / "one/docs.vfa"))
         w.fmt.set(fmt); w.encrypt.set(True); w.pw.set("pässword"); w.pw2.set("other"); w._refresh(); w.b_go.invoke()
         check(f"{fmt} window: different passwords are refused", w.job is None and boxes and "not the same" in boxes[-1][1])
+        if os.name != "nt":                                  # links to a chosen file, and to its folder
+            src = d / "two/note.txt"; (d / "alias.vfa").symlink_to(src); (d / "alias_dir").symlink_to(d / "two")
+            keep = w.output.get(), w.items; w.items = [(str(src), "note.txt")]; refused = []
+            for out in (src, d / "alias.vfa", d / "alias_dir/note.txt"):
+                w.output.set(str(out)); w.b_go.invoke(); refused.append(w.job is None and "cannot replace" in boxes[-1][1])
+            check(f"{fmt} window: an output that leads to a chosen file is refused", all(refused) and src.read_bytes() == b"a note", str(refused))
+            w.output.set(keep[0]); w.items = keep[1]
         w.pw2.set("pässword"); w.b_go.invoke()
         ok = until(lambda: w.made)
         check(f"{fmt} window: creates the archive", ok and w.status.get().startswith("Created docs.vfa"), f"{w.status.get()} {boxes}")

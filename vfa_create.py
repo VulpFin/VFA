@@ -55,6 +55,13 @@ def add_path(items: List[Tuple[str, str]], path: str) -> bool:
     items.append((path, unique_name(item_name(path), [n for _, n in items])))
     return True
 
+def replaces_input(output: str, items) -> bool:
+    """Whether writing output would replace one of the chosen files, also when a link or another spelling leads to it."""
+    def same(p):
+        try: return os.path.samefile(p, output)
+        except OSError: return os.path.normcase(p) == os.path.normcase(output)      # one of them does not exist
+    return any(same(p) for p, _ in items)
+
 # ---------------------------------------------------------------- what to run
 
 FORMATS = ("vfa1", "vfa2")
@@ -354,7 +361,7 @@ class CreateWindow(tk.Toplevel if tk else object):
         if not output: return "Choose where to save the archive."
         if os.path.isdir(output): return f"{output} is a folder. Choose a file name for the archive."
         if not os.path.isdir(os.path.dirname(output)): return f"The folder {os.path.dirname(output)} does not exist."
-        if any(os.path.normcase(p) == os.path.normcase(output) for p, _ in self.items):
+        if replaces_input(output, self.items):
             return "The archive cannot replace one of the files it packs. Choose another name."
         if self.encrypt.get():
             if not self.pw.get(): return "Enter a password, or turn encryption off."
