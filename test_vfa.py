@@ -9,7 +9,7 @@ VFA correctness harness (VFA1 and VFA2). No pytest needed:
     python test_vfa.py --big            # also the >4 GiB single-file tests (needs ~13 GB free, slow)
     python test_vfa.py --fuzz 5000      # more fuzz cases per archive (default 600)
     python test_vfa.py --only fuzz,ra   # groups: roundtrip,sample,encrypt,append,ra,refuse,paths,fuzz,determinism,sfx,signed,
-                                        #         codec,native,lz,cm,stl,obj,3mf,dedup,big
+                                        #         codec,native,lz,cm,stl,obj,3mf,dedup,create,big
 
 What "pass" means:
   roundtrip     every file comes back byte-identical (all methods x solid/non-solid, multi-block, edge-case files)
@@ -23,6 +23,7 @@ What "pass" means:
   native        (VFA2) the C codec built by every available compiler at -O0 and -O3 (MSVC /Od and /O2 on Windows)
                 gives identical output; no float/double in the codec source (C and Python, AST-checked); no
                 floating-point instruction in the compiled object; sanitizer (ASan+UBSan) fuzz of the C decoder
+  create        jobs of the creation window: names, options, encryption, failure and cancelling; with a display, the window too
 Failing fuzz inputs are saved to ./fuzz_failures/ for reproduction.
 """
 import itertools, os, re, sys, io, json, struct, shutil, hashlib, random, tempfile, subprocess, pathlib, time, contextlib, traceback, argparse
@@ -2363,6 +2364,92 @@ def t2_dedup(work, corpus):
     check("vfa2 dedup: solid, 256 KiB chunks, references into the current buffer and earlier chunks round-trip",
           all((out / pth).read_bytes() == dat for pth, dat in files))
 
+# ---------------------------------------------------------------- the creation window (vfa_create.py)
+
+def t_create(work, fmt):
+    import vfa_create as C, vfa2
+    d = pathlib.Path(tempfile.mkdtemp(prefix="create-", dir=work)).resolve(); rnd = random.Random(5)
+    (d / "one/docs/sub").mkdir(parents=True); (d / "two/docs").mkdir(parents=True)
+    (d / "one/docs/a.txt").write_bytes(b"alpha " * 9000); (d / "one/docs/sub/b.bin").write_bytes(rnd.randbytes(70_000))
+    (d / "two/docs/c.txt").write_bytes(b"gamma"); (d / "two/note.txt").write_bytes(b"a note")
+    if fmt == "vfa2" and not vfa2.NATIVE: skip(f"{fmt} creation window", "no C codec"); return
+
+    items = []
+    added = [C.add_path(items, str(d / p)) for p in ("one/docs/sub", "one/docs", "one/docs/a.txt", "two/docs", "two/note.txt", "two/note.txt")]
+    check(f"{fmt} creation: a folder replaces what is inside it, repeats are refused, equal names are told apart",
+          added == [True, True, False, True, True, False] and [n for _, n in items] == ["docs", "docs (2)", "note.txt"], str(items))
+    want = tree(d / "one"); want.update({k.replace("docs/", "docs (2)/", 1): v for k, v in tree(d / "two").items()})
+
+    def run(out, argv, password=None, items=items):
+        job = C.Job(str(out), items, argv, password); evs = []
+        while not evs or evs[-1][0] == "progress": evs += job.poll(); time.sleep(0.01)
+        return evs
+    def extracted(arc, *pw):
+        o = pathlib.Path(tempfile.mkdtemp(prefix="x-", dir=work))
+        return tree(o) if vfa("x", arc, "-o", o, *pw, env={"PW": "pässword"}).returncode == 0 else None
+
+    for level in C.LEVELS:
+        for solid in (False, True):
+            arc = d / f"{level}{solid}.vfa"
+            evs = run(arc, C.create_argv(str(arc), fmt, level, solid, models=True))
+            check(f"{fmt} creation: {level}{', solid' if solid else ''}: names are relative, round-trips",
+                  evs[-1][0] == "done" and evs[-1][1] == 4 and evs[-1][4] == [] and extracted(arc) == want, str(evs[-1]))
+    arc = d / "enc.vfa"; run(arc, C.create_argv(str(arc), fmt, "Normal", encrypt=True), "pässword")
+    check(f"{fmt} creation: encrypted, opens with the password only",
+          extracted(arc, "--password-env", "PW") == want and vfa("t", arc, expect=None).returncode != 0)
+
+    # the archive being replaced is inside a packed folder; then a failing job and a cancelled one leave it alone
+    arc = d / "one/docs/self.vfa"; arc.write_bytes(b"old"); argv = C.create_argv(str(arc), fmt, "Normal")
+    evs = run(arc, argv)
+    check(f"{fmt} creation: an archive inside the packed folder is left out, with a warning",
+          evs[-1][0] == "done" and len(evs[-1][4]) == 1 and extracted(arc) == want, str(evs[-1]))
+    before = arc.read_bytes()
+    evs = run(arc, argv, items=items + [(str(d / "missing"), "missing")])
+    check(f"{fmt} creation: a job that fails says why and keeps the old archive",
+          evs[-1][0] == "error" and "missing" in evs[-1][1] and arc.read_bytes() == before, str(evs[-1]))
+    (d / "big.bin").write_bytes(rnd.randbytes(1 << 20) * 64)
+    job = C.Job(str(arc), [(str(d / "big.bin"), "big.bin")], C.create_argv(str(arc), fmt, "Maximum")); part = pathlib.Path(job.part)
+    while not part.exists() and job.proc.is_alive(): time.sleep(0.01)
+    started = part.exists(); job.cancel()
+    check(f"{fmt} creation: cancelling stops the process, removes the partial file and keeps the old archive",
+          started and not job.proc.is_alive() and arc.read_bytes() == before and not list(arc.parent.glob("*.part")))
+
+    # the window itself
+    try: import tkinter as tk; root = tk.Tk()
+    except Exception as e: skip(f"{fmt} creation window", f"no display: {e}"); return
+    import vfa_viewer
+    boxes = []; old = C.messagebox
+    class Boxes:
+        def __getattr__(self, kind): return lambda title, text, **kw: boxes.append((kind, text)) or True
+    C.messagebox = Boxes()
+    try:
+        app = vfa_viewer.Viewer(root); w = app.on_new([str(d / "one/docs"), str(d / "two/docs")])
+        def until(cond, limit=60):
+            end = time.time() + limit
+            while not cond() and time.time() < end: root.update(); time.sleep(0.01)
+            return cond()
+        check(f"{fmt} window: lists the items and suggests a name", until(lambda: all(w.sizes.values())) and
+              [w.tree.item(i, "text") for i in w.tree.get_children()] == ["docs", "docs (2)"] and w.output.get() == str(d / "one/docs.vfa"))
+        w.fmt.set(fmt); w.encrypt.set(True); w.pw.set("pässword"); w.pw2.set("other"); w._refresh(); w.b_go.invoke()
+        check(f"{fmt} window: different passwords are refused", w.job is None and boxes and "not the same" in boxes[-1][1])
+        if os.name != "nt":                                  # links to a chosen file, and to its folder
+            src = d / "two/note.txt"; (d / "alias.vfa").symlink_to(src); (d / "alias_dir").symlink_to(d / "two")
+            keep = w.output.get(), w.items; w.items = [(str(src), "note.txt")]; refused = []
+            for out in (src, d / "alias.vfa", d / "alias_dir/note.txt"):
+                w.output.set(str(out)); w.b_go.invoke(); refused.append(w.job is None and "cannot replace" in boxes[-1][1])
+            check(f"{fmt} window: an output that leads to a chosen file is refused", all(refused) and src.read_bytes() == b"a note", str(refused))
+            w.output.set(keep[0]); w.items = keep[1]
+        w.pw2.set("pässword"); w.b_go.invoke()
+        ok = until(lambda: w.made)
+        check(f"{fmt} window: creates the archive", ok and w.status.get().startswith("Created docs.vfa"), f"{w.status.get()} {boxes}")
+        made = w.made; w.solid.set(True); again = str(w.b_go["text"]); w.made = made; w._refresh()
+        check(f"{fmt} window: changing an option afterwards offers Create again", again == "Create" and str(w.b_go["text"]) == "Open archive")
+        w.b_go.invoke()
+        check(f"{fmt} window: Open archive shows it in the viewer without asking for the password again",
+              not w.winfo_exists() and len(app.tree.get_children()) == len(app.archive.entries) > 4)
+        app.archive._c.close()
+    finally: C.messagebox = old; root.destroy()
+
 # ---------------------------------------------------------------- main
 
 def main():
@@ -2372,7 +2459,7 @@ def main():
     ap.add_argument("--fuzz", type=int, default=None); ap.add_argument("--only"); ap.add_argument("--keep", action="store_true")
     a = ap.parse_args()
     groups = set(a.only.split(",")) if a.only else {"roundtrip", "sample", "encrypt", "append", "ra", "refuse", "paths",
-                                                     "fuzz", "determinism", "sfx", "signed", "codec", "native", "lz", "cm", "stl", "obj", "3mf", "dedup"}
+                                                     "fuzz", "determinism", "sfx", "signed", "codec", "native", "lz", "cm", "stl", "obj", "3mf", "dedup", "create"}
     if a.big: groups.add("big")
     n = a.fuzz if a.fuzz is not None else (150 if a.quick else 600)
     work = pathlib.Path(tempfile.mkdtemp(prefix="vfa-test-"))
@@ -2383,7 +2470,7 @@ def main():
                  ("ra", lambda c: t_random_access(work)), ("refuse", lambda c: t_refuse(work)), ("paths", lambda c: t_paths(work)),
                  ("determinism", lambda c: t_determinism(work, c)), ("sfx", lambda c: t_sfx(work, c)),
                  ("signed", lambda c: t_signed(work, c, "vfa1")), ("fuzz", lambda c: t_fuzz(work, n, a.quick)),
-                 ("big", lambda c: t_big(work, "vfa1"))],
+                 ("create", lambda c: t_create(work, "vfa1")), ("big", lambda c: t_big(work, "vfa1"))],
         "vfa2": [("roundtrip", lambda c: t2_roundtrip(work, c)), ("sample", lambda c: t2_sample(work)),
                  ("encrypt", lambda c: t2_encrypt(work, c)), ("append", lambda c: t2_append(work, c)),
                  ("ra", lambda c: t2_random_access(work)),
@@ -2394,7 +2481,7 @@ def main():
                  ("cm", lambda c: t2_cm(work, c, a.quick)),
                  ("stl", lambda c: t2_stl(work, a.quick)), ("obj", lambda c: t2_obj(work, a.quick)), ("3mf", lambda c: t2_3mf(work, a.quick)),
                  ("dedup", lambda c: t2_dedup(work, c)), ("fuzz", lambda c: t2_fuzz(work, n, a.quick)),
-                 ("big", lambda c: t_big(work, "vfa2"))],
+                 ("create", lambda c: t_create(work, "vfa2")), ("big", lambda c: t_big(work, "vfa2"))],
     }
     try:
         corpus = make_corpus(work / "corpus")
