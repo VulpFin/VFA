@@ -625,7 +625,7 @@ computed from the other data blocks and any `e` parity blocks of the group.
 | 4 | magic | `VFR1` |
 | 1, 1, 1 | u8 K, u8 M, u8 b | as above |
 | 1 | u8 percent | what the writer was asked for; `vfa a` uses it again |
-| 4 | u32 G | |
+| 4 | u32 G | at most n |
 | 8 | u64 p | |
 | 66 | footer | a copy of the archive's footer: `L`, the SHA-256 digest, and which archive this belongs to |
 | 2 | reserved | 0 |
@@ -635,7 +635,7 @@ computed from the other data blocks and any `e` parity blocks of the group.
 | 4 | u32 packet size | |
 | 5 | end magic | `/VFR1` |
 
-A packet whose fields do not fit together (`K ≠ ceil(n / G)`, a damaged footer, a wrong CRC32) is ignored. Every packet
+A packet whose fields do not fit together (`G > n`, `K ≠ ceil(n / G)`, a damaged footer, a wrong CRC32) is ignored. Every packet
 describes the whole set, so any one that is left is enough to find out how the file was laid out.
 
 **Writer.** With percentage `P`: at most `floor(25500 / (100 + P))` data blocks in a group, `M = ceil(K · P / 100)` but at

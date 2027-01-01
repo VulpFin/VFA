@@ -67,7 +67,7 @@ class Layout:
         if magic != MAGIC or reserved or not k or not m or k + m > 255 or not MINLOG <= log <= MAXLOG or not groups: return None
         if _footer(footer) is None: return None
         lay = cls(k, m, log, percent, groups, footer)
-        if (lay.blocks + groups - 1) // groups != k or number >= lay.packets: return None
+        if groups > lay.blocks or (lay.blocks + groups - 1) // groups != k or number >= lay.packets: return None
         return lay, number
 
     def same(self, other): return HEAD.pack(MAGIC, self.k, self.m, self.log, self.percent, self.groups, 0, self.footer, 0) \
@@ -230,8 +230,12 @@ class Survey:
         end of the file (before a signature, and before pack_sfi's 88 bytes)."""
         end = self.last + self.lay.size; out = [end]
         if self.last > 0:
-            self.f.seek(end); b = self.f.read(MAX_MANIFEST); i = b.find(vx.MANIFEST_MAGIC)
-            if i >= 0: out.append(end + i + len(vx.MANIFEST_MAGIC))
+            self.f.seek(end); b = self.f.read(MAX_MANIFEST); i = b.find(vx.MANIFEST_MAGIC); hits = []
+            while i >= 0:                                 # the text of a manifest may hold its end magic, too: the length decides
+                if i >= 4 and struct.unpack_from("<I", b, i - 4)[0] == i - 4: hits = [i]; break
+                if len(hits) < 8: hits.append(i)          # a damaged length: the blocks' CRC32s decide
+                i = b.find(vx.MANIFEST_MAGIC, i + 1)
+            out += [end + i + len(vx.MANIFEST_MAGIC) for i in hits]
         view = vx._FileView(self.f, 0, self.file_size)
         for e in (self.file_size, vx._authenticode_end(view, self.file_size)):
             out += [e - self.lay.length, e - vx.PYI_COOKIE_LEN - self.lay.length]

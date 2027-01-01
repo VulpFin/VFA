@@ -1492,6 +1492,8 @@ def t2_recovery(work, corpus, quick):
         elif it % 4 == 0 and r.endswith(plain): stats["repaired"] += 1      # a forged first packet can change the packets, not the archive
         else: bad.append((it, len(r)))
     check(f"vfa2 recovery: random damage gives the original or a refusal {stats}", not bad and all(stats.values()), str(bad[:5]))
+    mine = RC.Layout.plan(foot(500), 5); head = lambda g: RC.HEAD.pack(RC.MAGIC, 1, 2, 9, 5, g, 0, mine.footer, 0)
+    check("vfa2 recovery: a packet that claims more groups than there are blocks is ignored", RC.Layout.parse(head(1)) is not None and RC.Layout.parse(head(2)) is None and RC.Layout.parse(head(10 ** 8)) is None)
     # 5. without the C codec: the same bytes
     code = ("import sys; sys.path.insert(0, sys.argv[1]); sys.modules['_vulp'] = None\nimport vfa2, vfa2_recovery as RC; assert not vfa2.NATIVE\n"
             "with open(sys.argv[2], 'r+b') as f: RC.add(f, 20)\n"
@@ -1541,13 +1543,13 @@ def t2_recovery(work, corpus, quick):
     cookie = struct.pack("!8sIIII64s", PS.PYI_MAGIC, 3088, 100, 50, 313, b"libpython3.13.so"); stub = d / "stub.exe"; stub.write_bytes(b"MZ" + os.urandom(2000) + os.urandom(3000) + cookie)
     src = d / "app"; src.mkdir(); (src / "inner.exe").write_bytes(os.urandom(9000) + PS.PYI_MAGIC + os.urandom(90_000)); pv = d / "app.vfa"; vfa("c", pv, "app", "--format", "vfa2", "--recovery", "10", cwd=d)
     for mode in ("sfi", "sfx"):
-        exe = d / f"{mode}.exe"; r = subprocess.run([PY, str(HERE / "pack_sfi.py"), "--stub", str(stub), "--archive", str(pv), "-o", str(exe), *(["--sfx"] if mode == "sfx" else ["--name", "T"])], capture_output=True, text=True)
-        b = exe.read_bytes(); ok = r.returncode == 0
+        exe = d / f"{mode}.exe"; r = subprocess.run([PY, str(HERE / "pack_sfi.py"), "--stub", str(stub), "--archive", str(pv), "-o", str(exe), *(["--sfx"] if mode == "sfx" else ["--name", "T", "--description", "ends in /VFIM1, or not"])], capture_output=True, text=True)
+        b = exe.read_bytes(); cut = d / f"{mode}_cut.exe"; cut.write_bytes(b[:-88 - 66]); r4 = vfa("r", cut, expect=None); whole = d / f"{mode}_cut.repaired.exe"; ok = r.returncode == 0
         if ok:
             with vx.open_container(str(exe)) as c: ok = c.stub_bytes == stub.read_bytes() and c.recovery is not None and (c.manifest or {}).get("name") == (None if mode == "sfx" else "T") and c.verify_digest()
         n = exe.stat().st_size; bx = scribble(exe, d / f"{mode}_b.exe", (n - 88 - 5000, 5000)); r2 = vfa("r", bx, expect=None); out = d / f"{mode}_b.repaired.exe"; x = d / f"{mode}_x"
         r3 = subprocess.run([PY, str(HERE / "sfx_stub.py"), "--from-file", str(out), "-o", str(x)], capture_output=True, text=True)
-        check(f"vfa2 recovery: {mode.upper()} keeps it, stubs find program, manifest and archive, and a damaged one is repaired", ok and out.exists() and out.read_bytes() == b
+        check(f"vfa2 recovery: {mode.upper()} keeps it, stubs find program, manifest and archive, and a damaged or cut-off one is repaired", ok and whole.exists() and whole.read_bytes() == b[:-88] and out.exists() and out.read_bytes() == b
               and r3.returncode == 0 and (x / "app/inner.exe").read_bytes() == (src / "inner.exe").read_bytes() and "does not cover the program" in r2.stdout, r.stderr[-200:] + r2.stderr[-300:] + r3.stderr[-200:])
 
 # ================================================================ VFA2 M4: vulp-lz + cross-chunk dedup
