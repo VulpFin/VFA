@@ -417,7 +417,10 @@ the format. Everything starts empty in every chunk. The stream holds, in this or
 1. *Lines.* Each line refers to a template: the line's text with a byte 1 in place of each number (a byte 2 for a minus
    sign and a number that counts back from the last row, in faces and `l` lines). Templates are predicted from the lines before. A new
    one is followed by its text. A template without such bytes is a line of plain text, such as a comment or `usemtl`.
-   The others must be well-formed `v`, `vt`, `vn`, `f` or `l` lines; all corners of a face have the same form.
+   The others must be well-formed `v`, `vt`, `vn`, `f` or `l` lines; all corners of a face have the same form, and there
+   is something between any two numbers. No two templates are equal, so there are at most `raw_size / 3 + 65,792`; a
+   reader refuses more. The templates of all lines together, plus the length of every exception less one, are at most
+   `raw_size` bytes.
 2. *Faces*, and lines through vertices (`l`), in file order. A corner is a new vertex or a known one, found as in
    vulp-stl among the far ends of open edges, the last faces and the next numbers. The position of a new vertex follows
    at once, predicted from the corners already known and the face across the shared edge. Texture coordinates and
