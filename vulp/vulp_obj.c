@@ -38,6 +38,7 @@
 #define NIN 7                       /* mixer inputs: six contexts and a bias */
 #define NSETS 3640                  /* mixer weight sets, chosen by the kind of decision */
 #define WALK 64
+#define PROBES 4096                 /* encoder: longest search in a hash table. Only a file made to collide needs more; it is refused */
 #define NONE 0xFFFFFFFFu
 #define LIM ((int64_t)1000000000000000000)       /* largest |s| */
 #define F32_LIM 0x7f7fffff
@@ -1344,11 +1345,12 @@ static int hash_grow(Z *z, Hash *H)                         /* a table for more 
 
 static int find_tpl(Z *z, Hash *H, const uint8_t *s, uint32_t len, const Tpl *T)     /* its number; new ones are added */
 {
-    uint32_t h = text_hash(s, len), q;
+    uint32_t h = text_hash(s, len), q, left = PROBES;
     if (z->ntpl * 2 > H->mask && !hash_grow(z, H)) return -1;
     for (q = h & H->mask; H->h[q] != NONE; q = (q + 1) & H->mask) {
         const Tpl *o = tplat(z, H->h[q]);
         if (o->len == len && !memcmp(z->txt + o->off, s, len)) return (int)H->h[q];
+        if (!--left) { z->bad = 1; return -1; }
     }
     {
         Tpl N = *T;
@@ -1438,13 +1440,15 @@ static void survey(Z *z)
     if (z->bad) { free(h); return; }
     for (i = 0; i < g->n; i++) {
         size_t a = (size_t)i * 3;
+        int left = PROBES;
         z->canon[i] = i;
         for (q = 0, k = 0; k < 3; k++) {
             int64_t s = g->s[a + (size_t)k], j;
             if (!(g->fl[a + (size_t)k] & EXC)) q = hm(q, h64(s));
             else for (j = 0; j < (s & 255); j++) q = hm(q, z->src[(s >> 8) + j]);
         }
-        for (q &= mask; h[q] != NONE && !same(z, g, (size_t)h[q] * 3, a); ) q = (q + 1) & mask;
+        for (q &= mask; h[q] != NONE && !same(z, g, (size_t)h[q] * 3, a) && left; left--) q = (q + 1) & mask;
+        if (!left) { z->bad = 1; break; }
         if (h[q] == NONE) h[q] = i; else { z->canon[i] = h[q]; z->welded = 0; }
     }
     free(h);

@@ -25,7 +25,7 @@ What "pass" means:
                 floating-point instruction in the compiled object; sanitizer (ASan+UBSan) fuzz of the C decoder
 Failing fuzz inputs are saved to ./fuzz_failures/ for reproduction.
 """
-import os, re, sys, io, json, struct, shutil, hashlib, random, tempfile, subprocess, pathlib, time, contextlib, traceback, argparse
+import itertools, os, re, sys, io, json, struct, shutil, hashlib, random, tempfile, subprocess, pathlib, time, contextlib, traceback, argparse
 import multiprocessing as mp
 from typing import Tuple
 
@@ -1729,6 +1729,10 @@ def t2_obj(work, quick):
                 "a = rss(); e = C.obj_encode(d); assert C.obj_decode(e, len(d)) == d; print(len(d), rss() - a)")
         r = subprocess.run([sys.executable, "-c", code], cwd=HERE, capture_output=True, text=True); size, used = map(int, r.stdout.split()) if r.returncode == 0 else (1, 1 << 40)
         check(f"vfa2 obj: short lines that are all different take at most 14 bytes of memory each, besides 6 MiB ({used / size:.1f} in all)", used <= 14 * size + (6 << 20), r.stderr[-300:])
+    # lines made to have one hash value in the encoder's table of templates (each pair of 3 letters leaves it the same)
+    p = b':P+FS9*Y7GJ(;hSh/B9mNpeo/^0Z1JP/Gc2pKIRuiw-MmOB^GR=K=c9)-qIP;u1GTm(R)d=Se;OgDd'
+    p = [(p[i:i + 3], p[i + 3:i + 6]) for i in range(0, len(p), 6)]; lines = [b"".join(x) for x in itertools.product(*p)]
+    check("vfa2 obj: a file made to slow down the encoder's search is left to the other coders", C.obj_encode(b"\n".join(lines)) is None and C.obj_encode(b"\n".join(lines[:2000])) is not None)
     # 3. the archive: who gets vulp-obj, every mode round-trips, same bytes for any thread count
     top = work / "obj_src"; shutil.rmtree(top, ignore_errors=True); d = top / "m"; d.mkdir(parents=True)
     big = obj_text(12, seed=5); mid = obj_text(4, seed=6, form="v//n"); assert len(big) > 60_000 and 4096 < len(mid) < 1 << 14
