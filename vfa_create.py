@@ -188,6 +188,7 @@ class CreateWindow(tk.Toplevel if tk else object):
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.bind("<Escape>", lambda ev: self.close())
         self.add(paths)
+        self.update_idletasks(); self.lift(); self.focus_set()   # above the viewer when both open at once
         self._tick()
 
     def _widgets(self):
@@ -260,7 +261,13 @@ class CreateWindow(tk.Toplevel if tk else object):
         ttk.Label(end, textvariable=self.status).grid(row=1, column=0, sticky="w")
         self.b_close = ttk.Button(end, text="Close", command=self.close); self.b_close.grid(row=1, column=1, padx=6)
         self.b_go = ttk.Button(end, text="Create", command=self.start); self.b_go.grid(row=1, column=2)
+        for v in (self.output, self.fmt, self.level, self.solid, self.models, self.encrypt, self.pw, self.pw2):
+            v.trace_add("write", self._edited)
         self._refresh()
+
+    def _edited(self, *_):
+        """A choice changed after an archive was created: offer Create again in place of Open archive."""
+        if self.made: self.made = None; self._refresh()
 
     def _refresh(self):
         """Match hints and enabled widgets to the choices."""

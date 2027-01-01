@@ -2377,6 +2377,8 @@ def t_create(work, fmt):
         w.pw2.set("pässword"); w.b_go.invoke()
         ok = until(lambda: w.made)
         check(f"{fmt} window: creates the archive", ok and w.status.get().startswith("Created docs.vfa"), f"{w.status.get()} {boxes}")
+        made = w.made; w.solid.set(True); again = str(w.b_go["text"]); w.made = made; w._refresh()
+        check(f"{fmt} window: changing an option afterwards offers Create again", again == "Create" and str(w.b_go["text"]) == "Open archive")
         w.b_go.invoke()
         check(f"{fmt} window: Open archive shows it in the viewer without asking for the password again",
               not w.winfo_exists() and len(app.tree.get_children()) == len(app.archive.entries) > 4)
