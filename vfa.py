@@ -121,7 +121,8 @@ def _parallel_pending(workers:int) -> int:
     return max(1, workers)
 
 class Progress:
-    def __init__(self, total_files:int, total_bytes:int, *, live:Optional[bool]=None, stream=None):
+    def __init__(self, total_files:int, total_bytes:int, *, live:Optional[bool]=None, stream=None, notify=None):
+        self.notify = notify              # called with this object at each step (the creation window); may raise to stop
         self.total_files = total_files
         self.total_bytes = total_bytes
         self.done_files = 0
@@ -159,6 +160,7 @@ class Progress:
         self.render(force=True)
 
     def render(self, *, force:bool=False):
+        if self.notify is not None: self.notify(self)
         if not self.live: return
         now = time.time()
         if not force and now - self._last_render < 0.10: return
@@ -495,12 +497,14 @@ def iter_tree(paths: List[str]):
     for p in paths:
         pth = pathlib.Path(p)
         if pth.is_dir():
-            for root, dirs, files in os.walk(pth):
+            for root, dirs, files in os.walk(pth, onerror=lambda e: LOGGER.warning(f"Skipped a folder that cannot be read: {e}")):
                 # os.walk lists entries in filesystem order (NTFS: alphabetical, ext4: hash order). Sort them so the
                 # entry order - and with it the packing of solid streams - is the same on every machine. (Stored
                 # metadata such as modes and timestamps is per-machine by design, so archive bytes can still differ.)
                 dirs.sort(); files.sort()
                 rp = pathlib.Path(root)
+                for d in dirs:                        # os.walk does not follow these, and they are not stored
+                    if os.path.islink(os.path.join(root, d)): LOGGER.warning(f"Left out {rp / d}: links to folders are not archived")
                 st = rp.lstat()
                 yield rp, st, ET_DIR
                 for name in files:
@@ -719,7 +723,9 @@ def _wants_password(args) -> bool:
     return bool(getattr(args, "password", False) or getattr(args, "password_env", None) or getattr(args, "password_file", None))
 
 def get_password(args) -> bytes:
-    """--password-env VAR / --password-file FILE for scripts and tests, otherwise an interactive prompt."""
+    """--password-env VAR / --password-file FILE for scripts and tests, otherwise an interactive prompt.
+    The creation window has asked already and sets args.password_text."""
+    if getattr(args, "password_text", None) is not None: return args.password_text.encode("utf-8")
     if getattr(args, "password_env", None):
         v = os.environ.get(args.password_env)
         if v is None: raise SystemExit(f"Environment variable {args.password_env} is not set")
@@ -832,11 +838,12 @@ def _check_exp(name:str, v, lo:int):
         raise SystemExit(f"{name} must be between {lo} and {MAX_BLOCK_EXP}")
 
 def _scan_inputs(items, args):
-    """Yield (entry_type, path, stat, meta_json_bytes|None) for the archive, capturing the metadata the flags ask
-    for. Symlinks are recorded (Linux), and later links to an already-seen inode become hardlink entries."""
+    """Yield (entry_type, name, path, stat, meta_json_bytes|None) for the archive, capturing the metadata the flags ask
+    for. name is the path stored in the archive: the input path as given, unless args.stored_name maps it. Symlinks are recorded (Linux), and later links to an already-seen inode become hardlink entries."""
     hardlinks: Dict[Tuple[int,int], str] = {}
+    stored_name = getattr(args, "stored_name", None) or str
     for fp, st, et in items:
-        rel = str(fp)
+        rel = str(fp); name = stored_name(fp)
         meta_obj = {}
         if LIN and args.posixmeta:
             meta_obj.update(posix_capture_meta(rel, st))
@@ -854,25 +861,25 @@ def _scan_inputs(items, args):
         enc = lambda: json.dumps(meta_obj, ensure_ascii=False).encode("utf-8") if meta_obj else None
         if et == ET_DIR:
             LOGGER.trace(f"Discovered directory {rel}")
-            yield ET_DIR, rel, st, enc(); continue
+            yield ET_DIR, name, rel, st, enc(); continue
         if et == ET_SYMLINK and LIN:            # elsewhere a symlink is archived as the file it points to (as before)
             meta_obj["link_target"] = os.readlink(rel)
             LOGGER.trace(f"Recorded symlink {rel} -> {meta_obj['link_target']}")
-            yield ET_SYMLINK, rel, st, enc(); continue
+            yield ET_SYMLINK, name, rel, st, enc(); continue
         if LIN and getattr(st, "st_nlink", 1) > 1:
             key_hl = hl_key(st)
             if key_hl in hardlinks:
                 meta_obj["hardlink_to"] = hardlinks[key_hl]
                 LOGGER.trace(f"Recorded hardlink {rel} -> {hardlinks[key_hl]}")
-                yield ET_HARDLINK, rel, st, enc(); continue
-            hardlinks[key_hl] = rel
+                yield ET_HARDLINK, name, rel, st, enc(); continue
+            hardlinks[key_hl] = name
         if LIN and args.sparse and stat.S_ISREG(st.st_mode):
             holes = detect_sparse(rel)
             if holes: meta_obj["holes"] = holes
-        yield ET_FILE, rel, st, enc()
+        yield ET_FILE, name, rel, st, enc()
 
 def _collect_items(args, solid: bool):
-    items = list(iter_tree(args.inputs))
+    items = args.items if getattr(args, "items", None) is not None else list(iter_tree(args.inputs))
     if solid and args.solid_by == "ext":
         items.sort(key=lambda it: (it[0].suffix.lower(), str(it[0])))
     return items
@@ -953,23 +960,25 @@ def _v2_write(f, items, args, settings, **kw):
     coder, filt, chunk_size = settings
     workers = _v2_workers(args, items, coder, chunk_size)
     file_items = [it for it in items if it[2] == ET_FILE]
-    prog = Progress(len(file_items), sum(int(getattr(st, "st_size", 0)) for _, st, _ in file_items), live=bool(args.solid))
+    prog = Progress(len(file_items), sum(int(getattr(st, "st_size", 0)) for _, st, _ in file_items), live=bool(args.solid),
+                    notify=getattr(args, "on_progress", None))
     nfiles = 0; total = 0; t0 = time.time()
     with (ThreadPoolExecutor(max_workers=workers) if workers > 1 else nullcontext()) as executor:
         w = vfa2.Writer2(f, chunk_size=chunk_size, solid=args.solid, coder=coder, filt=filt,
                          level=args.level, dedup=not args.no_dedup, cdc=not args.no_dedup, stl=_use_mesh(args.stl, coder), obj=_use_mesh(args.obj, coder),
                          mf=_use_mesh(getattr(args, "3mf"), coder), ply=_use_mesh(args.ply, coder), fbx=_use_mesh(args.fbx, coder),
                          progress=prog.update, executor=executor, max_pending=_parallel_pending(workers), **kw)
-        for et, rel, st, meta in _scan_inputs(items, args):
+        for et, name, rel, st, meta in _scan_inputs(items, args):
             mode = st.st_mode & 0o7777; ns = st.st_mtime_ns
-            if et == ET_DIR: w.add_dir(rel, mode, 0, meta, mtime_ns=ns)
+            if et == ET_DIR: w.add_dir(name, mode, 0, meta, mtime_ns=ns)
             elif et in (ET_SYMLINK, ET_HARDLINK):
-                w.add_link(rel, et == ET_HARDLINK, mode, 0, meta, mtime_ns=ns)
+                w.add_link(name, et == ET_HARDLINK, mode, 0, meta, mtime_ns=ns)
                 if et == ET_HARDLINK:
                     prog.begin_file(rel, st.st_size); prog.update(st.st_size); prog.finish_file()
             else:
                 prog.begin_file(rel, st.st_size)
-                with open(rel, "rb") as fr: n = w.add_file(rel, mode, 0, fr, meta, mtime_ns=ns)
+                with open(rel, "rb") as fr: n = w.add_file(name, mode, 0, fr, meta, mtime_ns=ns)
+                prog.update(n - prog.current_done)        # models go to the mesh coders whole, without calling progress
                 if n != st.st_size: LOGGER.warning(f"{rel} changed size while being archived ({st.st_size} -> {n} bytes)")
                 prog.finish_file()
                 nfiles += 1; total += n
@@ -1047,18 +1056,18 @@ def cmd_create(args):
         file_items = [it for it in items if it[2] == ET_FILE]
         total_files = len(file_items)
         total_bytes = sum(int(getattr(st, "st_size", 0)) for _, st, _ in file_items)
-        prog = Progress(total_files, total_bytes, live=bool(header.flags & F_SOLID))
+        prog = Progress(total_files, total_bytes, live=bool(header.flags & F_SOLID), notify=getattr(args, "on_progress", None))
         LOGGER.info(f"Preparing to compress {total_files} files ({human_bytes(total_bytes)}). Solid={bool(args.solid)} method={args.method} lvl={args.level}")
         solid = None
         if header.flags & F_SOLID:
             LOGGER.info(f"Solid chunk size {human_bytes(unit_size)}")
             solid = _SolidStream(sink, method, args.level, unit_size, executor, _parallel_pending(workers))
 
-        for et, rel, st, meta_bytes in _scan_inputs(items, args):
+        for et, name, rel, st, meta_bytes in _scan_inputs(items, args):
             st_mode = (st.st_mode & 0o7777)
             st_mtime = int(getattr(st, "st_mtime", time.time()))
             if et != ET_FILE:
-                toc.entries.append(FileEntry(rel, st_mode, st_mtime, 0, [], 0, et, meta_bytes))
+                toc.entries.append(FileEntry(name, st_mode, st_mtime, 0, [], 0, et, meta_bytes))
                 if et == ET_HARDLINK:
                     prog.begin_file(rel, st.st_size); prog.update(st.st_size); prog.finish_file()
                 continue
@@ -1069,12 +1078,12 @@ def cmd_create(args):
                 LOGGER.trace(f"cmd_create: encoding file {rel} raw={size} solid={solid is not None}")
             if solid is not None:
                 LOGGER.debug(f"Streaming file {rel} ({human_bytes(size)}) into solid stream")
-                entry = FileEntry(rel, st_mode, st_mtime, 0, [], solid.pos, ET_FILE, meta_bytes)
+                entry = FileEntry(name, st_mode, st_mtime, 0, [], solid.pos, ET_FILE, meta_bytes)
                 for piece in _read_pieces(rel):
                     solid.write(piece, prog.update); entry.size += len(piece)
             else:
                 LOGGER.debug(f"Compressing file {rel} ({human_bytes(size)})")
-                entry = FileEntry(rel, st_mode, st_mtime, 0, [], 0, ET_FILE, meta_bytes)
+                entry = FileEntry(name, st_mode, st_mtime, 0, [], 0, ET_FILE, meta_bytes)
                 for block in _parallel_blocks(sink, method, args.level, _read_pieces(rel, block_size), executor, _parallel_pending(workers)):
                     entry.blocks.append(block); entry.size += block[1]; prog.update(block[1])
             if entry.size != size:
