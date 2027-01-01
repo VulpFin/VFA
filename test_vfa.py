@@ -921,12 +921,21 @@ def t2_checkpoint(work, corpus):
     want = pack(*small, out=top / "plain.bin") and (top / "plain.bin").read_bytes(); ps = top / ("a.vfa" + V2.CP_STORE); pl = top / ("a.vfa" + V2.CP_LOG)
     clean(); cp(*small, die=20); b0, l0 = ps.read_bytes(), pl.read_bytes(); res = []
     for name, b, l in (("byte", b0[:5000] + bytes([b0[5000] ^ 1]) + b0[5001:], l0), ("cut", b0[:len(b0) // 2], l0), ("zeros", b0[:len(b0) // 2] + bytes(len(b0) - len(b0) // 2), l0), ("empty store", b"", l0),
-                       ("log cut", b0, l0[:-7]), ("log byte", b0, l0[:len(l0) // 2] + bytes([l0[len(l0) // 2] ^ 1]) + l0[len(l0) // 2 + 1:]), ("log zeros", b0, l0[:-300] + bytes(300)), ("log empty", b0, b""),
+                       ("log cut", b0, l0[:-7]), ("log byte", b0, l0[:len(l0) // 2] + bytes([l0[len(l0) // 2] ^ 1]) + l0[len(l0) // 2 + 1:]), ("log zeros", b0, l0[:-300] + bytes(300)), ("only a header", b0[:V2.HEADER_SIZE], b""),
                        ("log start", b0, l0[:20]), ("tail", b0 + b"junk" * 99, l0 + b"junk")):
         ps.write_bytes(b); pl.write_bytes(l); r = cp(*small); res.append((name, r.returncode == 0 and good() and not left() and (arc.read_bytes() == want or name in ("byte", "zeros")), made(r)[1]))
     check("vfa2 checkpoint: damaged or torn checkpoints still give a correct archive", all(x[1] for x in res), str(res))
     clean(); ps.write_bytes(b"somebody's file"); r = cp(*small)
     check("vfa2 checkpoint does not touch a file of that name that is not its own", r.returncode != 0 and "not a VFA checkpoint" in r.stderr and ps.read_bytes() == b"somebody's file", r.stderr[-300:])
+    # the same for the copy made at the end, and for an archive that happens to have the checkpoint's name; one's own copy goes
+    pn = top / ("a.vfa" + V2.CP_NEW); got = []
+    for p, data, before in ((pn, b"somebody's file", False), (pn, b"somebody's file", True), (pn, want, False), (ps, want, False)):
+        clean()
+        if before: cp(*small, die=3)
+        p.write_bytes(data); r = cp(*small); got.append(r.returncode != 0 and "move it away" in r.stderr and p.read_bytes() == data and not arc.exists())
+    clean(); cp(*small, die=3); pn.write_bytes(ps.read_bytes()[:3000]); r = cp(*small, "--level", "7"); got.append(r.returncode != 0 and pn.exists())
+    r = cp(*small); got.append(r.returncode == 0 and arc.read_bytes() == want and not left())
+    check("vfa2 checkpoint deletes an unfinished copy of its own, and nobody else's file", all(got), str(got))
     clean(); cp(*small, die=3); w = V2.CheckpointWriter(str(arc), chunk_size=1 << 17, coder=3, filt=None, level=5, cdc=True); r = cp(*small); w.release()
     check("vfa2 checkpoint: two processes cannot work on one archive", r.returncode != 0 and "Another process" in r.stderr, r.stderr[-300:])
     clean(); r = pack("--checkpoint", *small, patch="W.commit = lambda w: (_ for _ in ()).throw(PermissionError(13, 'in use'))"); r2 = cp(*small)

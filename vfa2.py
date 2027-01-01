@@ -1119,12 +1119,20 @@ class CheckpointWriter(Writer2):
         self.log = opened(self.out + CP_LOG)
         if not _lock_file(self.log) or not os.path.exists(self.out + CP_LOG) or not os.path.samestat(os.stat(self.out + CP_LOG), os.fstat(self.log.fileno())):
             raise VFAError(f"Another process is creating {self.out} at this moment.")
-        if os.path.exists(self.out + CP_NEW): os.remove(self.out + CP_NEW)       # a copy that was not finished
         self.store = opened(self.out + CP_STORE)
         head = self.store.read(HEADER_SIZE); log = self.log.read()
         if log[:len(CP_MAGIC)] != CP_MAGIC[:len(log)]: raise VFAError(f"{self.out + CP_LOG} is not a VFA checkpoint; move it away first.")
         if head[:4] != MAGIC[:len(head)]: raise VFAError(f"{self.out + CP_STORE} is not a VFA checkpoint; move it away first.")
         bodies = self._records(log); going_on = len(head) == HEADER_SIZE and bool(bodies); salt = None
+        # without a log, a store holds no more than a header; a copy is only made from a store, and starts like it
+        if not log and os.fstat(self.store.fileno()).st_size > HEADER_SIZE:
+            raise VFAError(f"{self.out + CP_STORE} has no {CP_LOG} file with it, so it cannot be continued; move it away first.")
+        stale = os.path.lexists(self.out + CP_NEW)
+        if stale:
+            new = b"?"
+            if going_on and os.path.isfile(self.out + CP_NEW):
+                with open(self.out + CP_NEW, "rb") as f: new = f.read(HEADER_SIZE)
+            if new != head[:len(new)]: raise VFAError(f"{self.out + CP_NEW} does not belong to this checkpoint; move it away first.")
         again = f"Use the same options again, or delete {self.out + CP_STORE} and {self.out + CP_LOG} to start over."
         if going_on:
             encrypted = bool(HDR.unpack(head[:HDR.size])[4] & RF_ENCRYPTED)
@@ -1153,6 +1161,7 @@ class CheckpointWriter(Writer2):
                                           f"(To start over, delete {self.out + CP_STORE} and {self.out + CP_LOG}.)", code=5)
         other = sorted({CP_OPTIONS.get(k, "the VFA version") for k in settings if before.get(k) != settings[k]})
         if other: raise VFAError(f"The interrupted archive was started with other options ({', '.join(other)}). {again}")
+        if stale: os.remove(self.out + CP_NEW)              # a copy that was not finished
         size = self.store.seek(0, os.SEEK_END); good = len(CP_MAGIC) + CP_REC.size + len(bodies[0]); self.seq = 1
         for body in bodies[1:]:
             r = self._unpack(body, self.seq)
