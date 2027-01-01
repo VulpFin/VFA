@@ -718,6 +718,7 @@ def _ply_layouts(raw):
         # packed bits (compressed splats) are not numbers: they stay in the rest
         return [_array(ROLE_GEN if r in bad else r, ty, big, nc, n, o, step) for r, nc, ty, o in out if ty != 7]
     for name, n, props in elements:
+        if n < 0 or n > len(raw): break                   # damaged: every row has at least one byte
         if not n or not props: continue
         if all(len(p) == 2 for p in props):
             step = sum(MESH_SIZES[p[1]] for p in props)
@@ -768,7 +769,7 @@ def _encode_ply_chunk(raw, coder, filt, level):
     fid, fp, info = route(raw, None, CODER_LZ) if filt is None else (*filt, {"why": "forced (--filter)"})
     other = _encode_chunk(raw, coder, fid, fp, level, info)
     for layout in _ply_layouts(bytes(raw)):
-        made = _native.mesh_encode(raw, layout)
+        made = _native.mesh_encode(raw, layout) if len(layout) <= len(raw) + 1024 else None      # the decoder's limit
         if made is not None: break
     else: return (*other[:5], {**(other[5] or {}), "why": f"PLY model that vulp-mesh does not take; {(other[5] or {}).get('why', '')}"})
     body, rest = made; payload = bytearray(MESH_HEAD.pack(len(layout), len(rest)))

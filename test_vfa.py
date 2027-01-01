@@ -2473,6 +2473,18 @@ def t2_ply(work, quick):
         except vx.VFAError: res["refused"] += 1
         except Exception as ex: bad.append((how, repr(ex)))
     check(f"vfa2 ply: damaged archives and payloads are refused cleanly, never wrong {res}", not bad and res["refused"], str(bad[:4]))
+    # odd headers: whatever they say, the file is stored exactly
+    head = b"ply\nformat binary_little_endian 1.0\n"; bad = []
+    odd = {"400 properties, one row": head + b"element t 1\n" + b"property char a\nproperty uchar b\n" * 200 + b"end_header\n" + bytes(400)}
+    for a in (b"-5", b"4294967296", b"99999999999", b"x"):
+        for k, w in enumerate((b"element vertex ", b"element face ")):
+            i = mid.index(w) + len(w); odd[f"{a} {w}"] = mid[:i] + a + mid[mid.index(b"\n", i):]
+    for nm, x in odd.items():
+        try:
+            fid, _, cid, cp, pay, _ = V2._encode_ply_chunk(x, V2.CODER_LZ, None, 5)
+            if cid == S and V2._mesh_decode(cp, pay, len(x)) != x: bad.append(nm)
+        except Exception as ex: bad.append((nm, repr(ex)))
+    check(f"vfa2 ply: {len(odd)} files with odd headers are packed without an error", not bad, str(bad[:4]))
     # the worker count allows for a large PLY file; appending, the pure-Python fallback, and refusals by name
     import vfa as V
     large = work / "ply_large.ply"
