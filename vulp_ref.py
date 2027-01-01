@@ -1424,7 +1424,7 @@ def obj_decode(payload, n: int) -> bytes:
     return _OBJ(p, n).run()
 
 # ---- vulp-mesh (vulp_mesh.c)
-_M64 = (1 << 64) - 1; _MESH_SIZE = (4, 8, 1, 1, 2, 2, 4, 4, 8); _MESH_SIGNED = (2, 4, 6, 8)
+_M64 = (1 << 64) - 1; _M61 = 1 << 61; _MESH_SIZE = (4, 8, 1, 1, 2, 2, 4, 4, 8); _MESH_SIGNED = (2, 4, 6, 8)
 _M_SGN, _M_TOP, _M_LOW, _M_ROLE, _M_PICK, _M_FACE = 4096, 4160, 4164, 4228, 5728, 6088
 _MGEN, _MPOS, _MNRM, _MUV, _MCOL, _MTAN, _MBIN, _MTRK, _MEDG, _MQUA = range(10)
 
@@ -1752,7 +1752,7 @@ class _MESH(_OBJ):
                 w = _angle([x - y for x, y in zip(u[(j + 1) % n], u[j])], [x - y for x, y in zip(u[j - 1], u[j])])
                 c = [x * w >> 30 for x in nn]; self.ang.append(w)
                 for s in (sm[v], psum[self.r2c[v]]):
-                    for k in range(3): s[k] += c[k]; s[3 + k] += nn[k]; s[6 + k] += N[k]
+                    for k in range(3): s[k] += c[k]; s[3 + k] += nn[k]; s[6 + k] = max(-_M61, min(_M61, s[6 + k] + N[k]))
         return sm, psum
 
     def normals(self, a, sm, psum):
