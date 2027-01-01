@@ -9,7 +9,7 @@ VFA correctness harness (VFA1 and VFA2). No pytest needed:
     python test_vfa.py --big            # also the >4 GiB single-file tests (needs ~13 GB free, slow)
     python test_vfa.py --fuzz 5000      # more fuzz cases per archive (default 600)
     python test_vfa.py --only fuzz,ra   # groups: roundtrip,sample,encrypt,append,ra,refuse,paths,fuzz,determinism,sfx,signed,
-                                        #         codec,native,lz,cm,stl,obj,3mf,dedup,big
+                                        #         codec,native,lz,cm,stl,obj,3mf,dedup,checkpoint,big
 
 What "pass" means:
   roundtrip     every file comes back byte-identical (all methods x solid/non-solid, multi-block, edge-case files)
@@ -854,6 +854,97 @@ def t2_append(work, corpus):
     r = run("vfa2.Writer2.close = lambda *a: os._exit(9)")
     check("vfa2 append: a process killed half-way leaves the archive as it was", r.returncode == 9 and base.read_bytes() == data and vfa("t", base).returncode == 0)
     for p in work.glob("*.tmp"): p.unlink()
+
+def t2_checkpoint(work, corpus):
+    """`vfa c --checkpoint`: a pack that is killed goes on where it was; nothing that changed in between goes in old."""
+    import vfa2 as V2
+    top = work / "v2cp"; shutil.rmtree(top, ignore_errors=True); src = top / "src"; src.mkdir(parents=True)
+    shutil.copytree(corpus, src / "c"); rnd = random.Random(8)
+    for n in ("same1", "same2"): (src / "c" / n).write_bytes(b"the same twice " * 9000)
+    arc = top / "a.vfa"; env = {"VFA_TEST_PW": "pw"}; pw = ["--password-env", "VFA_TEST_PW", "--kdf-mem-kib", "8192", "--kdf-time", "1", "--kdf-parallel", "1"]
+    left = lambda: sorted(p.name for p in top.glob("a.vfa.*"))
+    def pack(*opts, die=None, patch="", e=env, cwd=src, args=("c",), out=None):
+        """die: kill the process after that many chunks were saved; a negative number: in the middle of writing that chunk."""
+        code = "import os, sys; sys.path.insert(0, sys.argv[1]); import vfa, vfa2\nW = vfa2.CheckpointWriter; n = [0]\n" + patch
+        if die is not None and die >= 0:
+            code += f"\nreal = W._record\ndef rec(w, d):\n    real(w, d); n[0] += 'raw' in d\n    if n[0] >= {die}: os._exit(9)\nW._record = rec"
+        elif die is not None:
+            code += f"\nreal = W._write_encoded\ndef enc(w, *a):\n    n[0] += 1\n    if n[0] >= {-die}: w.store.write(b'VCK2 half a chunk'); w.store.flush(); os._exit(9)\n    real(w, *a)\nW._write_encoded = enc"
+        return subprocess.run([PY, "-c", code + "\nvfa.main(sys.argv[2:])", str(HERE), "c", str(out or arc), *args, "--format", "vfa2", *opts], capture_output=True, text=True,
+                              cwd=cwd, env={**os.environ, **e})
+    cp = lambda *o, **k: pack("--checkpoint", *o, **k)
+    def good(password=None, want=src):
+        out = top / "out"; shutil.rmtree(out, ignore_errors=True); open_extract(arc, out, password); return same_tree(want, out)[0]
+    def clean():
+        for p in top.glob("a.vfa*"): p.unlink()
+    small = ["--chunk-exp", "17"]
+    for opts in (small, [*small, "--solid"], [*small, "--no-dedup", "--threads", "1"], [*small, "--method", "cm", "--level", "1"]):
+        tag = " ".join(opts[2:]) or "default"; clean()
+        pack(*opts, out=top / "plain.bin"); want = (top / "plain.bin").read_bytes()
+        r = cp(*opts); ok = r.returncode == 0 and arc.read_bytes() == want and not left(); arc.write_bytes(b"old")
+        codes = [cp(*opts, die=d).returncode for d in (0, 1, -3, 7, -2, 5)]; old = arc.read_bytes() == b"old"; r = cp(*opts)
+        check(f"vfa2 checkpoint: stopped six times, then identical to an archive made in one go ({tag})",
+              ok and codes == [9] * 6 and old and r.returncode == 0 and "Continuing" in r.stdout and arc.read_bytes() == want and not left() and good(), f"{ok} {codes} {old} {r.stdout[-200:]}{r.stderr[-300:]}")
+    def made(r):
+        m = re.search(r"(\d+) chunk\(s\)\. Solid=\w+(?:\. (\d+) chunk)?", r.stdout); return (int(m[1]), int(m[2] or 0)) if m else (0, 0)
+
+    # encrypted: same keys, no nonce twice, equal files do not show, the log tells nothing
+    clean(); r0 = cp(*small, *pw, die=30); log = (top / ("a.vfa" + V2.CP_LOG)).read_bytes(); store = (top / ("a.vfa" + V2.CP_STORE)).read_bytes()
+    r = cp(*small, e=env, die=None); check("vfa2 checkpoint refuses to go on without the password", r.returncode != 0 and "with a password" in r.stderr, r.stderr[-300:])
+    r = cp(*small, *pw, e={"VFA_TEST_PW": "no"}); check("vfa2 checkpoint refuses a wrong password (exit 5)", r.returncode == 5 and "Wrong password" in r.stderr, r.stderr[-300:])
+    check("vfa2 checkpoint: refusals leave the checkpoint as it was", (top / ("a.vfa" + V2.CP_LOG)).read_bytes() == log and (top / ("a.vfa" + V2.CP_STORE)).read_bytes() == store)
+    check("vfa2 checkpoint: the log of an encrypted archive is encrypted", b"raw" not in log and b"coder" not in log and b"chunk" not in log)
+    cp(*small, *pw, die=5); r = cp(*small, *pw); nonces = []; datas = []
+    with vx.open_container(str(arc)) as c:
+        c.unlock("pw")
+        for off, *_ in c.chunks: fh = c._read_frame_header(off, V2.CHUNK_MAGIC, "x"); nonces.append(fh["nonce"]); datas.append(bytes(c.arc[fh["body"]:fh["end"]]))
+    check("vfa2 checkpoint: encrypted, went on with the saved chunks, every nonce and every chunk distinct",
+          r0.returncode == 9 and r.returncode == 0 and made(r)[1] >= 35 and good("pw") and len(set(nonces)) == len(nonces) and len(set(datas)) == len(datas) and not left(), f"{made(r)} {r.stderr[-300:]}")
+    clean(); cp(*small, die=5); r = cp(*small, *pw)
+    check("vfa2 checkpoint refuses to add a password half-way", r.returncode != 0 and "without a password" in r.stderr, r.stderr[-300:])
+    r = cp(*small, "--level", "7", "--solid"); check("vfa2 checkpoint refuses other options by name", r.returncode != 0 and "--level, --solid" in r.stderr and "Traceback" not in r.stderr, r.stderr[-300:])
+
+    # files that change while nobody looks, with size and time as before: never the old content
+    for enc in (False, True):
+        for opts in ([], ["--solid"]):
+            o = [*small, *opts, *(pw if enc else [])]; clean(); s2 = top / "s2"; shutil.rmtree(s2, ignore_errors=True); shutil.copytree(src, s2)
+            cp(*o, die=45, cwd=s2); f = s2 / "c/allbytes.bin"; st = f.stat(); b = bytearray(f.read_bytes()); b[1000] ^= 1; f.write_bytes(b); os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))
+            (s2 / "c/data.csv").write_bytes((s2 / "c/data.csv").read_bytes()[:-70_000] + b"shorter"); (s2 / "c/block_exact.bin").unlink(); (s2 / "c/aaa.bin").write_bytes(rnd.randbytes(200_000))
+            full = pack("--checkpoint", *o, cwd=s2, patch="import shutil, types\nvfa2.shutil = types.SimpleNamespace(disk_usage=lambda p: types.SimpleNamespace(free=5), copymode=shutil.copymode)")
+            r = cp(*o, cwd=s2); n, again = made(r)
+            check(f"vfa2 checkpoint: changed, shortened, removed and added files are packed as they are now ({' '.join(opts) or 'non-solid'}{' encrypted' if enc else ''})",
+                  r.returncode == 0 and good("pw" if enc else None, s2) and 0 < again and not left(), f"{n} {again} {r.stderr[-300:]}")
+            check("vfa2 checkpoint: too little space to copy the saved chunks is said, and nothing is lost", full.returncode != 0 and "Not enough free space" in full.stderr and again == n, f"{n} {again} {full.stderr[-300:]}")
+
+    # a damaged checkpoint: bad chunks are made again, a torn or damaged log only loses what follows
+    want = pack(*small, out=top / "plain.bin") and (top / "plain.bin").read_bytes(); ps = top / ("a.vfa" + V2.CP_STORE); pl = top / ("a.vfa" + V2.CP_LOG)
+    clean(); cp(*small, die=20); b0, l0 = ps.read_bytes(), pl.read_bytes(); res = []
+    for name, b, l in (("byte", b0[:5000] + bytes([b0[5000] ^ 1]) + b0[5001:], l0), ("cut", b0[:len(b0) // 2], l0), ("zeros", b0[:len(b0) // 2] + bytes(len(b0) - len(b0) // 2), l0), ("empty store", b"", l0),
+                       ("log cut", b0, l0[:-7]), ("log byte", b0, l0[:len(l0) // 2] + bytes([l0[len(l0) // 2] ^ 1]) + l0[len(l0) // 2 + 1:]), ("log zeros", b0, l0[:-300] + bytes(300)), ("log empty", b0, b""),
+                       ("log start", b0, l0[:20]), ("tail", b0 + b"junk" * 99, l0 + b"junk")):
+        ps.write_bytes(b); pl.write_bytes(l); r = cp(*small); res.append((name, r.returncode == 0 and good() and not left() and (arc.read_bytes() == want or name in ("byte", "zeros")), made(r)[1]))
+    check("vfa2 checkpoint: damaged or torn checkpoints still give a correct archive", all(x[1] for x in res), str(res))
+    clean(); ps.write_bytes(b"somebody's file"); r = cp(*small)
+    check("vfa2 checkpoint does not touch a file of that name that is not its own", r.returncode != 0 and "not a VFA checkpoint" in r.stderr and ps.read_bytes() == b"somebody's file", r.stderr[-300:])
+    clean(); cp(*small, die=3); w = V2.CheckpointWriter(str(arc), chunk_size=1 << 17, coder=3, filt=None, level=5, cdc=True); r = cp(*small); w.release()
+    check("vfa2 checkpoint: two processes cannot work on one archive", r.returncode != 0 and "Another process" in r.stderr, r.stderr[-300:])
+    clean(); r = pack("--checkpoint", *small, patch="W.commit = lambda w: (_ for _ in ()).throw(PermissionError(13, 'in use'))"); r2 = cp(*small)
+    check("vfa2 checkpoint: an output that cannot be replaced loses no work", "Cannot replace" in r.stderr and r2.returncode == 0 and len(set(made(r2))) == 1 and arc.read_bytes() == want, r.stderr[-300:])
+    clean(); r = pack("--checkpoint", *small, patch="n2 = [0]\nreal2 = W._chunk\ndef stop(w, *a):\n    n2[0] += 1\n    if n2[0] > 9: raise KeyboardInterrupt\n    return real2(w, *a)\nW._chunk = stop")
+    check("vfa2 checkpoint: Ctrl-C says how to go on", r.returncode == 130 and "same command again" in r.stderr and "Traceback" not in r.stderr and len(left()) == 2 and cp(*small).returncode == 0 and arc.read_bytes() == want, r.stderr[-300:])
+    # the archive inside the folder being packed: its own files stay out
+    inside = src / "c/in.vfa"
+    try:
+        cp(*small, die=5, out=inside); r = cp(*small, out=inside); r = cp(*small, out=inside)
+        with vx.open_container(str(inside)) as c: c.unlock(None); names = [e["path"] for e in c.entries]
+        check("vfa2 checkpoint: an archive inside the packed folder does not pack itself", r.returncode == 0 and not any("in.vfa" in x for x in names))
+    finally:
+        for p in (src / "c").glob("in.vfa*"): p.unlink()
+    r = vfa("c", top / "v1.vfa", "c", "--checkpoint", cwd=src, expect=None); check("vfa1 refuses --checkpoint by name", r.returncode != 0 and "--format vfa2 only" in r.stderr)
+    # models (chunks with a coder of their own)
+    m = top / "m"; m.mkdir(); (m / "a.obj").write_bytes(obj_text(40)); (m / "b.txt").write_text("text " * 90_000); (m / "c.obj").write_bytes(obj_text(30, seed=2)); o = ["--obj", "on", "--solid", "--chunk-exp", "20"]
+    pack(*o, cwd=top, args=("m",), out=top / "plain.bin"); clean(); cp(*o, cwd=top, args=("m",), die=1); cp(*o, cwd=top, args=("m",), die=1); r = cp(*o, cwd=top, args=("m",))
+    check("vfa2 checkpoint: models, solid", r.returncode == 0 and made(r)[1] >= 2 and arc.read_bytes() == (top / "plain.bin").read_bytes(), f"{made(r)} {r.stderr[-300:]}")
 
 def _err(fn) -> str:
     try: fn(); return ""
@@ -2314,7 +2405,7 @@ def main():
     ap.add_argument("--fuzz", type=int, default=None); ap.add_argument("--only"); ap.add_argument("--keep", action="store_true")
     a = ap.parse_args()
     groups = set(a.only.split(",")) if a.only else {"roundtrip", "sample", "encrypt", "append", "ra", "refuse", "paths",
-                                                     "fuzz", "determinism", "sfx", "signed", "codec", "native", "lz", "cm", "stl", "obj", "3mf", "dedup"}
+                                                     "fuzz", "determinism", "sfx", "signed", "codec", "native", "lz", "cm", "stl", "obj", "3mf", "dedup", "checkpoint"}
     if a.big: groups.add("big")
     n = a.fuzz if a.fuzz is not None else (150 if a.quick else 600)
     work = pathlib.Path(tempfile.mkdtemp(prefix="vfa-test-"))
@@ -2335,7 +2426,7 @@ def main():
                  ("native", lambda c: t2_native(work, c)), ("lz", lambda c: t2_lz(work, c)),
                  ("cm", lambda c: t2_cm(work, c, a.quick)),
                  ("stl", lambda c: t2_stl(work, a.quick)), ("obj", lambda c: t2_obj(work, a.quick)), ("3mf", lambda c: t2_3mf(work, a.quick)),
-                 ("dedup", lambda c: t2_dedup(work, c)), ("fuzz", lambda c: t2_fuzz(work, n, a.quick)),
+                 ("dedup", lambda c: t2_dedup(work, c)), ("checkpoint", lambda c: t2_checkpoint(work, c)), ("fuzz", lambda c: t2_fuzz(work, n, a.quick)),
                  ("big", lambda c: t_big(work, "vfa2"))],
     }
     try:
