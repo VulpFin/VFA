@@ -889,6 +889,13 @@ static uint32_t pv(const Z *z, uint32_t c) { return z->cj[c] ? c - 1 : c + z->cn
 /* ---- normals */
 
 
+static int64_t add61(int64_t a, int64_t b)                   /* a + b, kept within 2^61: areas are at most 2^52, but a file can repeat a face often */
+{
+    const int64_t lim = (int64_t)1 << 61;
+    a += b;
+    return a > lim ? lim : a < -lim ? -lim : a;
+}
+
 /* Sums of the normals of the faces around each vertex: weighted by the angle there (sum[0..2]), equally ([3..5]) and by
  * area ([6..8]); and around each point. fn: the normal of each face, or NULL */
 static void sums(Z *z, const Attr *P, int64_t *sum, int64_t *psum, int64_t *fn, int64_t *ang)
@@ -918,7 +925,7 @@ static void sums(Z *z, const Attr *P, int64_t *sum, int64_t *psum, int64_t *fn, 
             for (k = 0; k < 3; k++) { a[k] = u[(j + 1) % n][k] - u[j][k]; b[k] = u[(j + n - 1) % n][k] - u[j][k]; }
             w = angle(a, b);
             if (ang) ang[c0 - n + j] = w;
-            for (k = 0; k < 3; k++) { c[k] = asr64(nn[k] * w, 30); s[k] += c[k]; s[3 + k] += nn[k]; s[6 + k] += N[k]; v[k] += c[k]; v[3 + k] += nn[k]; v[6 + k] += N[k]; }
+            for (k = 0; k < 3; k++) { c[k] = asr64(nn[k] * w, 30); s[k] += c[k]; s[3 + k] += nn[k]; s[6 + k] = add61(s[6 + k], N[k]); v[k] += c[k]; v[3 + k] += nn[k]; v[6 + k] = add61(v[6 + k], N[k]); }
         }
     }
 }
