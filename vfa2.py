@@ -35,6 +35,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
 import vfa_extract as vx
+import vfa2_recovery
 from vfa_extract import VFAError, ET_FILE, ET_DIR, ET_SYMLINK, ET_HARDLINK, ET_NAMES
 
 # vfa.py supplies its VLog instance when the CLI selects --format vfa2.  Keeping
@@ -102,14 +103,14 @@ class Codec:
     def __init__(self, cid, name, encode=None, decode=None):
         self.id, self.name, self.encode, self.decode = cid, name, encode, decode
 
-NATIVE_API = 7                               # vulp.h VULP_VERSION this code needs (2: vulp-lz, cdc; 3: optimal parser;
-                                             # 4: vulp-cm; 5: vulp-stl; 6: vulp-obj; 7: vulp-3mf)
+NATIVE_API = 8                               # vulp.h VULP_VERSION this code needs (2: vulp-lz, cdc; 3: optimal parser;
+                                             # 4: vulp-cm; 5: vulp-stl; 6: vulp-obj; 7: vulp-3mf; 8: recovery data)
 NATIVE_PROBLEM = ""                          # why the C extension is not used, if it is not
 try:
     import _vulp as _native                  # C codec core (build_vulp.py)
     if getattr(_native, "VERSION", 0) < NATIVE_API or not all(hasattr(_native, f) for f in ("lz_encode", "lz_decode", "cdc", "cm_encode", "cm_decode",
                                                                                            "stl_probe", "stl_encode", "stl_decode", "obj_encode", "obj_decode",
-                                                                                           "deflate", "deflate_find")):
+                                                                                           "deflate", "deflate_find", "rs_apply")):
         # a module built from older sources (e.g. left over from M3): never call into it half-way
         NATIVE_PROBLEM = (f"the _vulp extension at {getattr(_native, '__file__', '?')} is out of date (API "
                           f"{getattr(_native, 'VERSION', 0)}, need {NATIVE_API}); rebuild it with: python build_vulp.py")
@@ -1115,7 +1116,7 @@ class CheckpointWriter(Writer2):
         self.frames: List[Tuple[int, int]] = []             # where each chunk's frame is in the store: offset, length
         self.shas: Dict[int, str] = {}                      # chunk index -> SHA-256 of its original bytes
         self.n_saved = self.reused = self.reused_bytes = self.damaged = 0
-        self.store_end = 0; self.seq = 0; self.frame_hash = None; self.key = None; self.synced = time.monotonic()
+        self.store_end = 0; self.seq = 0; self.frame_hash = None; self.key = None; self.copied = False; self.synced = time.monotonic()
         try: self._open(password, kw)
         except BaseException: self.release(); raise
 
@@ -1131,15 +1132,11 @@ class CheckpointWriter(Writer2):
         if log[:len(CP_MAGIC)] != CP_MAGIC[:len(log)]: raise VFAError(f"{self.out + CP_LOG} is not a VFA checkpoint; move it away first.")
         if head[:4] != MAGIC[:len(head)]: raise VFAError(f"{self.out + CP_STORE} is not a VFA checkpoint; move it away first.")
         bodies = self._records(log); going_on = len(head) == HEADER_SIZE and bool(bodies); salt = None
-        # without a log, a store holds no more than a header; a copy is only made from a store, and starts like it
+        # without a log, a store holds no more than a header
         if not log and os.fstat(self.store.fileno()).st_size > HEADER_SIZE:
             raise VFAError(f"{self.out + CP_STORE} has no {CP_LOG} file with it, so it cannot be continued; move it away first.")
-        stale = os.path.lexists(self.out + CP_NEW)
-        if stale:
-            new = b"?"
-            if going_on and os.path.isfile(self.out + CP_NEW):
-                with open(self.out + CP_NEW, "rb") as f: new = f.read(HEADER_SIZE)
-            if new != head[:len(new)]: raise VFAError(f"{self.out + CP_NEW} does not belong to this checkpoint; move it away first.")
+        stale = os.path.lexists(self.out + CP_NEW); foreign = f"{self.out + CP_NEW} does not belong to this checkpoint; move it away first."
+        if stale and not going_on: raise VFAError(foreign)
         again = f"Use the same options again, or delete {self.out + CP_STORE} and {self.out + CP_LOG} to start over."
         if going_on:
             encrypted = bool(HDR.unpack(head[:HDR.size])[4] & RF_ENCRYPTED)
@@ -1168,15 +1165,18 @@ class CheckpointWriter(Writer2):
                                           f"(To start over, delete {self.out + CP_STORE} and {self.out + CP_LOG}.)", code=5)
         other = sorted({CP_OPTIONS.get(k, "the VFA version") for k in settings if before.get(k) != settings[k]})
         if other: raise VFAError(f"The interrupted archive was started with other options ({', '.join(other)}). {again}")
-        if stale: os.remove(self.out + CP_NEW)              # a copy that was not finished
         size = self.store.seek(0, os.SEEK_END); good = len(CP_MAGIC) + CP_REC.size + len(bodies[0]); self.seq = 1
         for body in bodies[1:]:
             r = self._unpack(body, self.seq)
             if r is None: break
             good += CP_REC.size + len(body); self.seq += 1
+            if "copy" in r: self.copied = True; continue
             if r["off"] + r["len"] > size: continue         # a power cut: the log reached the disk, the chunk did not
             self.saved.setdefault(r["raw"], collections.deque()).append(r)
             self.store_end = max(self.store_end, r["off"] + r["len"]); self.n_saved += 1
+        if stale:
+            if not self.copied: raise VFAError(foreign)
+            os.remove(self.out + CP_NEW)                    # a copy that was not finished
         self.log.seek(good); self.log.truncate(); self.store.seek(self.store_end); self.store.truncate()
         _trace(f"CheckpointWriter: {self.n_saved} chunks saved, {self.store_end} bytes")
 
@@ -1257,28 +1257,37 @@ class CheckpointWriter(Writer2):
             if off != at: self._rewrite(); break
         else: self.store.seek(self.pos); self.store.truncate()       # as if it had never been interrupted
         super().close(records)
-        self._sync(self.f)
 
-    def _rewrite(self):
-        """The store holds chunks that are not needed any more, or not in order: copy the right ones to a new file."""
+    def _copy(self, parts, size):
+        """Go on in a new file, which starts with these parts (offset, length) of the store; size: what it will need."""
         folder = os.path.dirname(os.path.abspath(self.out)); free = shutil.disk_usage(folder).free
-        if free < self.pos:
-            raise VFAError(f"Not enough free space in {folder}: files changed since the interruption, so the saved chunks have to be "
-                           f"copied once ({self.pos} bytes needed, {free} free). The checkpoint is kept.")
-        self.f = open(self.out + CP_NEW, "w+b"); h = hashlib.sha256()
-        for off, n in [(0, self.header_size), *self.frames]:
+        if free < size: raise VFAError(f"Not enough free space in {folder}: the archive has to be copied once ({size} bytes needed, {free} free). "
+                                       "The checkpoint is kept.")
+        if not self.copied: self._record({"copy": 1}); self._sync(self.log); self.copied = True      # whose file it is, if we are killed
+        self.f = open(self.out + CP_NEW, "x+b"); h = hashlib.sha256()
+        for off, n in parts:
             self.store.seek(off)
             while n:
                 b = self.store.read(min(n, 1 << 22))
                 if not b: break
                 self.f.write(b); h.update(b); n -= len(b)
-        if h.digest() != self.hasher.digest(): raise VFAError("The checkpoint changed while it was being used.")
+        return h.digest()
+
+    def _rewrite(self):
+        """The store holds chunks that are not needed any more, or not in order: copy the right ones to a new file."""
+        if self._copy([(0, self.header_size), *self.frames], self.pos) != self.hasher.digest():
+            raise VFAError("The checkpoint changed while it was being used.")
+
+    def detach(self, percent=0):
+        """After close(): have the finished archive in a file of its own, f, which may be changed before commit() (by
+        recovery data of that percentage, say) without putting the checkpoint at risk."""
+        if self.f is self.store: self.store.flush(); self._copy([(0, self.pos)], self.pos + self.pos * percent // 100)
 
     def commit(self):
         """Put the finished archive in its place, in one step, and remove the checkpoint."""
         made = self.f.name if self.f is not self.store else self.out + CP_STORE
         if os.path.exists(self.out): shutil.copymode(self.out, made)
-        self.f.close(); self.store.close()                  # Windows cannot rename an open file
+        self._sync(self.f); self.f.close(); self.store.close()      # Windows cannot rename an open file
         os.replace(made, self.out)
         if made != self.out + CP_STORE: os.remove(self.out + CP_STORE)
         # the log last, and while it is locked: once it is free, it may be another process's log
@@ -1346,6 +1355,9 @@ class Archive2(vx.Extractable):
         if self.index_off + self.index_len != len(self.arc) or self.index_off < HEADER_SIZE:
             raise VFAError("Index position in the footer is inconsistent (corrupted archive).")
         self.manifest, self.stub_end = vx.find_manifest(self.buf, self.arc_start)
+        # recovery data stands before the archive, and before a manifest; None also if its last packet is damaged
+        self.recovery = vfa2_recovery.before(self.buf, self.stub_end, self.buf[fstart:fstart + FOOTER_SIZE])
+        if self.recovery is not None: self.stub_end -= self.recovery.size
         self._parse_header()
         _trace(f"Archive2._locate: index_offset={self.index_off} archive_bytes={len(self.arc)}")
 

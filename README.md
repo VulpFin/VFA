@@ -10,6 +10,7 @@ It blends the features of 7-Zip and RAR with a modern, Python-powered backend, p
 * **Append support** (add files to existing archives)
 * **Encryption**: AES-256-GCM with Argon2id / scrypt KDFs
 * **Password protection**
+* **Recovery data** (optional, VFA2): repair a damaged archive
 * **Self-extracting (SFX) executables** on Windows
 * Verbose/debug logging with aligned timestamps, ETA, ratios, and stats
 * Metadata preservation:
@@ -57,6 +58,12 @@ vfa a data.vfa ./more
 
 # A long pack that may be interrupted (VFA2): run the same command again, and it continues
 vfa c big.vfa ./big --format vfa2 --checkpoint
+
+# Recovery data (VFA2): 5% extra, from which damage of about that size can be repaired. Older versions read the archive as usual.
+vfa c data.vfa ./data --format vfa2 --recovery 5
+vfa rr data.vfa 5          # add it to an existing archive, or change it; 0 removes it
+vfa t data.vfa             # also checks the recovery data
+vfa r data.vfa             # damaged? writes data.repaired.vfa, identical to the original (no password needed)
 
 # Which version is this?
 vfa --version
@@ -144,11 +151,11 @@ contains a PyInstaller program. It appends a copy of the stub's PyInstaller cook
 - Parallel compression and extraction (`--threads`, automatic by default)
 - Viewer to browse, test, extract and create archives (`vfa_viewer`)
 - Checkpoint and restart for long packs (`--checkpoint`, VFA2)
+- Recovery data and repair (`--recovery`, `vfa rr`, `vfa r`; VFA2)
 
 ## Planned / Future Features
 - Drag and drop in the viewer, and adding to an existing archive from it
 - Built-in SFX creator (no need to manually append stub + archive)
-- Recovery records / error correction
 - Integration with cloud storage backends (e.g. S3, WebDAV)
 - Plugin system for new compression/encryption methods
 

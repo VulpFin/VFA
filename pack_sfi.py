@@ -62,6 +62,7 @@ def contains_pyi_magic(path: str) -> bool:
             if PYI_MAGIC in tail + block: return True
             tail = block[-(len(PYI_MAGIC) - 1):]
 ARCHIVE_MAGICS = {b"VFA1": b"/VFA1", b"VFA2": b"/VFA2"}   # head -> tail
+RECOVERY_MAGIC = b"VFR1"               # recovery data in front of a VFA2 archive (vfa2_recovery.py)
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Create a VFA self-finishing installer (SFI)")
@@ -106,6 +107,14 @@ def main(argv=None):
 
     with open(a.archive, "rb") as f:
         head = f.read(4); f.seek(-5, os.SEEK_END); tail = f.read(5)
+    recovery = 0                          # size of the recovery data in front of a VFA2 archive
+    if head == RECOVERY_MAGIC and tail == ARCHIVE_MAGICS[b"VFA2"]:
+        import vfa2
+        try:
+            with vfa2.Archive2(a.archive) as c:
+                if c.recovery is not None and c.stub_end == 0 and c.manifest is None: head = b"VFA2"; recovery = c.recovery.size
+        except vfa2.VFAError as e: ap.error(f"{a.archive}: {e}")
+        if not recovery: ap.error(f"{a.archive} has damaged recovery data; repair it first (vfa r).")
     if ARCHIVE_MAGICS.get(head) != tail:
         ap.error(f"{a.archive} is not a VFA archive (bad magic).")
     blob = json.dumps(m, ensure_ascii=False).encode("utf-8")
@@ -117,8 +126,14 @@ def main(argv=None):
         except ValueError as e: ap.error(str(e))          # before anything is written
     with open(a.output, "wb") as out:
         out.write(stub)
+        # the manifest must stand directly before the archive, where stubs look for it: after the recovery data
+        with open(a.archive, "rb") as f:
+            while recovery:
+                b = f.read(min(recovery, 1 << 20)); recovery -= len(b); out.write(b)
+                if not b: raise RuntimeError("archive changed while packing")
+            at_archive = f.tell()
         if not a.sfx: out.write(blob); out.write(struct.pack("<I", len(blob))); out.write(MANIFEST_MAGIC)
-        with open(a.archive, "rb") as f: shutil.copyfileobj(f, out, 1 << 20)
+        with open(a.archive, "rb") as f: f.seek(at_archive); shutil.copyfileobj(f, out, 1 << 20)
         if trailer and out.tell() != at: raise RuntimeError(f"archive changed while packing ({out.tell()} != {at})")
         out.write(trailer)
     if os.name != "nt": os.chmod(a.output, 0o755)

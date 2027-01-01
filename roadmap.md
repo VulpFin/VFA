@@ -25,7 +25,7 @@ This roadmap tracks the progress of the **Vulpfin File Archive (VFA)** project â
 ---
 
 ## Power-User Features (Next Steps)
-- [ ] Recovery records / parity blocks (like RAR repair)
+- [x] Recovery records / parity blocks (like RAR repair): VFA2, `--recovery`, `vfa rr`, `vfa r`
 - [ ] Checksums per file in TOC (SHA-256)
 - [x] Multithreaded extraction (parallel block decode)
 - [ ] Streaming mode (stdin/stdout support)
@@ -51,5 +51,4 @@ This roadmap tracks the progress of the **Vulpfin File Archive (VFA)** project â
 ### Notes
 - VFA is already comparable to tools like **7-Zip** and **RAR**, with modern encryption and solid archiving.  
 - Short-term focus: polish the **debug logging**, **per-file checksums**, and **parallel extraction**.  
-- Mid-term: add **recovery records**.  
 - Long-term: experiment with **deduplication** and **new codecs**.
