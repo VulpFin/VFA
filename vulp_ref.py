@@ -1420,8 +1420,8 @@ def obj_decode(payload, n: int) -> bytes:
 
 # ---- vulp-mesh (vulp_mesh.c)
 _M64 = (1 << 64) - 1; _MESH_SIZE = (4, 8, 1, 1, 2, 2, 4, 4, 8); _MESH_SIGNED = (2, 4, 6, 8)
-_M_SGN, _M_TOP, _M_LOW, _M_ROLE, _M_PICK, _M_FACE = 4096, 4160, 4164, 4228, 5578, 5938
-_MGEN, _MPOS, _MNRM, _MUV, _MCOL, _MTAN, _MBIN, _MTRK, _MEDG = range(9)
+_M_SGN, _M_TOP, _M_LOW, _M_ROLE, _M_PICK, _M_FACE = 4096, 4160, 4164, 4228, 5728, 6088
+_MGEN, _MPOS, _MNRM, _MUV, _MCOL, _MTAN, _MBIN, _MTRK, _MEDG, _MQUA = range(10)
 
 def _clamp64(v): return ((v + (1 << 63)) & _M64) - (1 << 63)          # wrap to a signed 64-bit number
 
@@ -1430,9 +1430,9 @@ class _MeshArray:
         w, self.nc, self.n, self.off, self.step, self.per = z.words(6)
         self.role = w & 255; self.ty = w >> 8 & 15; self.end = "big" if w >> 12 & 1 else "little"
         role = self.role; self.ixd = w >> 13 & 1; self.fine = w >> 14 & 1
-        if (w >> 15 or role > _MEDG or self.ty > 8 or not 1 <= self.nc <= 64 or not 1 <= self.n <= z.n or not self.per or (rows and self.n != rows)
+        if (w >> 15 or role > _MQUA or self.ty > 8 or not 1 <= self.nc <= 64 or not 1 <= self.n <= z.n or not self.per or (rows and self.n != rows)
                 or (role in (_MNRM, _MBIN) and (self.nc != 3 or self.ty > 5)) or (role == _MPOS and (self.nc != 3 or self.ty > 1)) or (role == _MTAN and (self.nc not in (3, 4) or self.ty > 5))
-                or (role == _MTRK and self.ty > 1) or (role == _MEDG and (self.nc != 1 or self.ty != 6 or self.ixd))): _bad()
+                or (role in (_MTRK, _MQUA) and self.ty > 1) or (role == _MQUA and self.nc != 4) or (role == _MEDG and (self.nc != 1 or self.ty != 6 or self.ixd))): _bad()
         self.s = _MESH_SIZE[self.ty]; self.size = self.nc * self.s; self.mb = (23, 52)[self.ty] if self.ty < 2 else 0; self.f32 = 0
         if not self.step: self.step = self.size * self.per
         if self.off == _M32: self.off = z.next
@@ -1440,7 +1440,7 @@ class _MeshArray:
         runs = (self.n - 1) // self.per + 1
         if self.per > z.n // self.size or (runs - 1) * self.step > z.n: _bad()
         for i in range(runs): z.claim(self.off + i * self.step, (self.per if i + 1 < runs else self.n - i * self.per) * self.size)
-        self.eq = [0] * 8; self.kh = self.rh = self.pc = 0; self.pv = [0, 0]; self.ps = [0, 0, 0]; self.score = [0] * 8; self.sg = 1; self.ts = [[0] * 4 for _ in range(8)]
+        self.eq = [0] * 8; self.kh = self.rh = self.pc = 0; self.pv = [0, 0]; self.ps = [0, 0, 0]; self.score = [0] * 8; self.sg = 1; self.ts = [[0] * 5 for _ in range(8)]
         self.er = [None] * 8; self.le = [None] * 8; self.nz = [0] * 8; self.im = z.im
         self.fmask = (1 << max(4, min(16, self.n.bit_length()))) - 1; self.fol = {}
 
@@ -1643,14 +1643,18 @@ class _MESH(_OBJ):
             if r:
                 h = _hm(self.row_hash(a, r - 1), self.row_hash(a, r - 2) if r > 1 else 0) >> 16 & a.fmask; last = a.fol.get(h); a.fol[h] = r
                 if a.nc > 1 and self.row_hit(a, r, ((r - 1, 1), (last, 4), (r - 2 if r > 1 else None, 2)), 2, None): continue
-            v[1] = v[1] or v[0]; v[2] = v[2] or v[1]; p = a.at(r)
-            for i, abc in enumerate(zip(*v)):
-                ts = a.ts[i & 7]; E = max(map(a.expo, abc)); x, y, w = (a.fix(k, E) for k in abc)
-                g = (abc[0], a.unfix(x + (x - y >> 1), E), a.unfix(2 * x - y, E), a.unfix(3 * x - 3 * y + w, E)); best = ts.index(min(ts)); alt = [abc[0]]
+            v[1] = v[1] or v[0]; v[2] = v[2] or v[1]; p = a.at(r); o = list(range(a.nc)); unit = 1 << 60; quat = a.role == _MQUA; cols = list(zip(*v))
+            if quat and r: big = [abs(a.to30(x)) for x in v[0]]; o.append(o.pop(3 - big[::-1].index(max(big))))
+            for i in o:
+                abc = cols[i]; ts = a.ts[i & 7]; E = max(map(a.expo, abc)); x, y, w = (a.fix(k, E) for k in abc)
+                g = (abc[0], a.unfix(x + (x - y >> 1), E), a.unfix(2 * x - y, E), a.unfix(3 * x - 3 * y + w, E))
+                if quat and i == o[3] and unit > 0: w = _isqrt(unit); g = (*g, a.from30(-w if 2 * x - y < 0 else w))
+                best = ts.index(min(ts[:len(g)])); alt = [abc[0]]
                 if a.nc > 1: alt += [abc[1]] if r > 1 else []
                 elif last is not None: alt.append(a.load(a.at(last)))
                 self.value(a, p + i * a.s, i, alt, g[best], best); x = a.load(p + i * a.s)
-                for k in range(4): ts[k] += (a.off_by(x, g[k]) - a.step_(x) + 12) * 16 - ts[k] >> 2
+                if quat: w = a.to30(x); unit = 0 if abs(w) > _OBJ_ONE else unit - w * w
+                for k in range(len(g)): ts[k] += (a.off_by(x, g[k]) - a.step_(x) + 12) * 16 - ts[k] >> 2
 
     # ---- faces
     def pick(self, g, cands, frm, lim, ctx):
@@ -1883,7 +1887,7 @@ class _MESH(_OBJ):
         for _ in range(nca):
             if not self.corner: _bad()
             a = _MeshArray(self, 0); I = None; nc = len(self.corner)
-            if a.role in (_MPOS, _MTRK) or (not a.ixd and a.role != _MEDG and a.n != nc): _bad()
+            if a.role in (_MPOS, _MTRK, _MQUA) or (not a.ixd and a.role != _MEDG and a.n != nc): _bad()
             if a.ixd:
                 I = _MeshArray(self, nc)
                 if I.ixd or I.role or I.nc != 1 or not 2 <= I.ty <= 7: _bad()
@@ -1927,7 +1931,7 @@ class _MESH(_OBJ):
             if k: self.mesh(); continue
             a = _MeshArray(self, 0)
             if a.ixd: _bad()
-            if a.role == _MTRK: self.track(a); continue
+            if a.role in (_MTRK, _MQUA): self.track(a); continue
             if a.role == _MNRM or a.role > _MCOL: a.role = 0
             self.table(a)
         if self.ip != len(self.p): _bad()

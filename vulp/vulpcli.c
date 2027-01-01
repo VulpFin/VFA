@@ -39,7 +39,7 @@ static size_t stl_count(size_t n) { return (n - stl_prefix(n)) / 50; }
 
 /* A vulp-mesh layout that fits any n bytes (test_vfa.py has the same one): with 15000 or more, a mesh of 28-byte vertices
  * (position, normal, colour) whose triangles have one-byte vertex numbers and, per corner, a pair of u16, an f64 normal, an
- * f32 tangent and an f64 binormal; then tables of f64, i64 and i8 numbers and a track of f32. Returns its size. */
+ * f32 tangent and an f64 binormal; then tables of f64, i64 and i8 numbers, a track of f32 and unit quaternions of f32. Returns its size. */
 static size_t mesh_layout(size_t n, uint8_t *lay)
 {
     uint32_t w[96], k = 0, off = 0, i;
@@ -50,9 +50,9 @@ static size_t mesh_layout(size_t n, uint8_t *lay)
                               5, 3, nf * 3, f + 87, 195, 3, 6 | 1 << 8 | 1 << 14, 3, nf * 3, f + 123, 195, 3};
         memcpy(w, m, sizeof m); k = sizeof m / sizeof m[0]; off = f + nf * 195;
     }
-    for (i = 0; i < 4; i++) {
-        uint32_t size = i < 2 ? 16 : i < 3 ? 2 : 8, rows = (uint32_t)((n - off) / 3 / size), ty = i == 0 ? 1 : i == 1 ? 8 : i == 2 ? 2 : 0;
-        const uint32_t m[] = {0, ty << 8 | (i == 3 ? 7 : 0), 2, rows, off, size, 1};
+    for (i = 0; i < 5; i++) {
+        uint32_t size = i < 2 || i > 3 ? 16 : i < 3 ? 2 : 8, rows = (uint32_t)((n - off) / 3 / size), ty = i == 0 ? 1 : i == 1 ? 8 : i == 2 ? 2 : 0;
+        const uint32_t m[] = {0, ty << 8 | (i == 3 ? 7 : i > 3 ? 9 : 0), i > 3 ? 4 : 2, rows, off, size, 1};
         if (!rows) break;
         memcpy(w + k, m, sizeof m); k += 7; off += rows * size;
     }
