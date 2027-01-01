@@ -859,7 +859,8 @@ def t2_checkpoint(work, corpus):
     """`vfa c --checkpoint`: a pack that is killed goes on where it was; nothing that changed in between goes in old."""
     import vfa2 as V2
     top = work / "v2cp"; shutil.rmtree(top, ignore_errors=True); src = top / "src"; src.mkdir(parents=True)
-    shutil.copytree(corpus, src / "c"); rnd = random.Random(8)
+    shutil.copytree(corpus, src / "c", ignore=shutil.ignore_patterns("program.exe", "random.bin", "repetitive.txt")); rnd = random.Random(8)
+    (src / "c/noise.bin").write_bytes(rnd.randbytes(700_000))
     for n in ("same1", "same2"): (src / "c" / n).write_bytes(b"the same twice " * 9000)
     arc = top / "a.vfa"; env = {"VFA_TEST_PW": "pw"}; pw = ["--password-env", "VFA_TEST_PW", "--kdf-mem-kib", "8192", "--kdf-time", "1", "--kdf-parallel", "1"]
     left = lambda: sorted(p.name for p in top.glob("a.vfa.*"))
@@ -908,7 +909,7 @@ def t2_checkpoint(work, corpus):
     for enc in (False, True):
         for opts in ([], ["--solid"]):
             o = [*small, *opts, *(pw if enc else [])]; clean(); s2 = top / "s2"; shutil.rmtree(s2, ignore_errors=True); shutil.copytree(src, s2)
-            cp(*o, die=45, cwd=s2); f = s2 / "c/allbytes.bin"; st = f.stat(); b = bytearray(f.read_bytes()); b[1000] ^= 1; f.write_bytes(b); os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))
+            cp(*o, die=25, cwd=s2); f = s2 / "c/allbytes.bin"; st = f.stat(); b = bytearray(f.read_bytes()); b[1000] ^= 1; f.write_bytes(b); os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))
             (s2 / "c/data.csv").write_bytes((s2 / "c/data.csv").read_bytes()[:-70_000] + b"shorter"); (s2 / "c/block_exact.bin").unlink(); (s2 / "c/aaa.bin").write_bytes(rnd.randbytes(200_000))
             full = pack("--checkpoint", *o, cwd=s2, patch="import shutil, types\nvfa2.shutil = types.SimpleNamespace(disk_usage=lambda p: types.SimpleNamespace(free=5), copymode=shutil.copymode)")
             r = cp(*o, cwd=s2); n, again = made(r)
