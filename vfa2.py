@@ -1120,9 +1120,13 @@ class CheckpointWriter(Writer2):
         try: self._open(password, kw)
         except BaseException: self.release(); raise
 
+    @staticmethod
+    def _open_private(path, flags=0):
+        """Open or create a file that only its owner can read: whoever may not read the archive may not read its parts."""
+        return os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT | flags | getattr(os, "O_BINARY", 0), 0o600), "r+b")
+
     def _open(self, password, kw):
-        opened = lambda p: os.fdopen(os.open(p, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o666), "r+b")
-        self.log = opened(self.out + CP_LOG)
+        opened = self._open_private; self.log = opened(self.out + CP_LOG)
         mine = _lock_file(self.log)
         try: mine = mine and os.path.samestat(os.stat(self.out + CP_LOG), os.fstat(self.log.fileno()))
         except FileNotFoundError: mine = False              # the other process finished just now and deleted it
@@ -1264,7 +1268,7 @@ class CheckpointWriter(Writer2):
         if free < size: raise VFAError(f"Not enough free space in {folder}: the archive has to be copied once ({size} bytes needed, {free} free). "
                                        "The checkpoint is kept.")
         if not self.copied: self._record({"copy": 1}); self._sync(self.log); self.copied = True      # whose file it is, if we are killed
-        self.f = open(self.out + CP_NEW, "x+b"); h = hashlib.sha256()
+        self.f = self._open_private(self.out + CP_NEW, os.O_EXCL); h = hashlib.sha256()
         for off, n in parts:
             self.store.seek(off)
             while n:
@@ -1285,8 +1289,15 @@ class CheckpointWriter(Writer2):
 
     def commit(self):
         """Put the finished archive in its place, in one step, and remove the checkpoint."""
-        made = self.f.name if self.f is not self.store else self.out + CP_STORE
-        if os.path.exists(self.out): shutil.copymode(self.out, made)
+        made = self.out + (CP_NEW if self.f is not self.store else CP_STORE)
+        try: old = os.stat(self.out)
+        except FileNotFoundError: old = None
+        if old is not None:                                 # as if it had been written over
+            if os.name != "nt":
+                try: os.chown(made, old.st_uid, old.st_gid)
+                except OSError: pass
+            shutil.copymode(self.out, made)
+        elif os.name != "nt": mask = os.umask(0o077); os.umask(mask); os.chmod(made, 0o666 & ~mask)
         self._sync(self.f); self.f.close(); self.store.close()      # Windows cannot rename an open file
         os.replace(made, self.out)
         if made != self.out + CP_STORE: os.remove(self.out + CP_STORE)

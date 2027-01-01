@@ -951,6 +951,17 @@ def t2_checkpoint(work, corpus):
     check("vfa2 checkpoint with --recovery: same file as in one go, and a kill while adding it loses nothing",
           got == [(9, True)] * 3 and r.returncode == 0 and arc.read_bytes() == rec and n == again > 0 and not left() and vfa("t", arc).returncode == 0, f"{got} {n} {again} {r.stderr[-300:]}")
     r = cp(*small, die=5); r = cp(*small, "--recovery", "10"); check("vfa2 checkpoint: --recovery may be added when going on", r.returncode == 0 and arc.read_bytes() == rec and made(r)[1] >= 5)
+    if os.name != "nt":                                     # the parts are private, the archive gets the mode it would have had anyway
+        mode = lambda p: p.stat().st_mode & 0o777; got = []; mask = os.umask(0o022)
+        try:
+            for old, rec in ((None, []), (0o600, []), (0o640, ["--recovery", "5"])):
+                clean()
+                if old: arc.write_bytes(b"old"); arc.chmod(old)
+                r = pack("--checkpoint", *small, *rec, patch=dying) if rec else cp(*small, die=3)
+                got.append(([mode(p) for p in top.glob("a.vfa.*")], cp(*small, *rec).returncode, mode(arc) == (old or 0o644)))
+        finally: os.umask(mask)
+        check("vfa2 checkpoint: the saved parts are readable by their owner only, the finished archive as usual",
+              [len(g[0]) for g in got] == [2, 2, 3] and all(set(g[0]) == {0o600} and g[1:] == (0, True) for g in got), str(got))
     # a second process that starts just as the first one deletes its log: it is refused, or keeps its own log
     clean(); kw = dict(chunk_size=1 << 17, coder=3, filt=None, level=5); w = V2.CheckpointWriter(str(arc), **kw); w.add_file("x", 0o644, 0, b"1"); w.close(); real = os.remove; second = []
     def remove(p, *a, **k):

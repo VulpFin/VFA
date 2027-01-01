@@ -598,7 +598,7 @@ What `vfa a` (`Writer2(base=...)`) does:
 continues. The format does not change: an interrupted and continued archive is the same, byte for byte, as one made in one go
 (encrypted ones differ in their random salt and nonces, as always).
 
-Two files stand next to the archive until it is finished. `NAME.vfa` itself appears, or is replaced, in one step at the end.
+Two files, readable only by their owner, stand next to the archive until it is finished. `NAME.vfa` itself appears, or is replaced, in one step at the end.
 
 - `NAME.vfa.checkpoint`: the header, then chunk frames exactly as they go into the archive.
 - `NAME.vfa.checkpoint-log`: `VFA2CKP1`, then records `u32 length, u32 CRC32, body`. The first body holds the compression options,
