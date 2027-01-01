@@ -879,7 +879,7 @@ def _collect_items(args, solid: bool):
 
 # ---------- Commands ----------
 def _use_mesh(choice, coder) -> bool:
-    """--stl, --obj, --3mf, --ply and --fbx: on, or auto with --method cm."""
+    """--stl, --obj, --3mf, --ply, --fbx and --glb: on, or auto with --method cm."""
     import vfa2
     return choice == "on" or (choice == "auto" and coder == vfa2.CODER_CM)
 
@@ -895,7 +895,7 @@ def _v2_settings(args):
     if coder == vfa2.CODER_CM:
         LOGGER.info(f"vulp-cm: maximum compression; each chunk keeps vulp-lz where CM does not win. CM chunks "
                     f"decode at about 1 MB/s and need about {13 << vfa2.cm_bits(args.level) >> 20} MiB to decode.")
-    for name in ("stl", "obj", "3mf", "ply", "fbx"):
+    for name in ("stl", "obj", "3mf", "ply", "fbx", "glb"):
         if getattr(args, name) == "on" and coder not in (vfa2.CODER_LZ, vfa2.CODER_CM): raise SystemExit(f"--{name} on needs --method lz or cm")
     try: filt = vfa2.parse_filter(args.filter)
     except ValueError as e: raise SystemExit(str(e))
@@ -942,6 +942,9 @@ def _v2_workers(args, items, coder, chunk_size) -> int:
     if _use_mesh(args.fbx, coder):
         limit = min(chunk_size, vfa2.MESH_CHUNK); size = _largest_mesh(items, lambda path, head, size: vfa2.is_fbx(path, head), limit, 1 << 16)
         extra = max(extra, vfa2.scene_model_bytes(min(limit, size), vfa2.cm_bits(args.level) if coder == vfa2.CODER_CM else 0))
+    if _use_mesh(args.glb, coder):                        # (the writer unpacks nothing here: the image is as large as the file)
+        limit = min(chunk_size, vfa2.MESH_CHUNK); size = min(limit, _largest_mesh(items, lambda path, head, size: vfa2.is_glb(path, head), limit, 1 << 16))
+        extra = max(extra, vfa2.mesh_model_bytes(size, vfa2.cm_bits(args.level) if coder == vfa2.CODER_CM else 0) + 3 * size + 24 * min(size, vfa2.GLB_JSON))
     workers = _parallel_workers(args.threads, chunk_size, args.max_ram_mib, enabled=coder != 0, extra_bytes=extra)
     if workers > 1:
         LOGGER.info(f"Parallel compression enabled: {workers} worker threads, up to {_parallel_pending(workers)} chunks in flight")
@@ -958,7 +961,7 @@ def _v2_write(f, items, args, settings, **kw):
     with (ThreadPoolExecutor(max_workers=workers) if workers > 1 else nullcontext()) as executor:
         w = vfa2.Writer2(f, chunk_size=chunk_size, solid=args.solid, coder=coder, filt=filt,
                          level=args.level, dedup=not args.no_dedup, cdc=not args.no_dedup, stl=_use_mesh(args.stl, coder), obj=_use_mesh(args.obj, coder),
-                         mf=_use_mesh(getattr(args, "3mf"), coder), ply=_use_mesh(args.ply, coder), fbx=_use_mesh(args.fbx, coder),
+                         mf=_use_mesh(getattr(args, "3mf"), coder), ply=_use_mesh(args.ply, coder), fbx=_use_mesh(args.fbx, coder), glb=_use_mesh(args.glb, coder),
                          progress=prog.update, executor=executor, max_pending=_parallel_pending(workers), **kw)
         for et, rel, st, meta in _scan_inputs(items, args):
             mode = st.st_mode & 0o7777; ns = st.st_mtime_ns
@@ -1003,6 +1006,7 @@ def cmd_create(args):
     if getattr(args, "3mf") != "auto": raise SystemExit("--3mf applies to --format vfa2 only")
     if args.ply != "auto": raise SystemExit("--ply applies to --format vfa2 only")
     if args.fbx != "auto": raise SystemExit("--fbx applies to --format vfa2 only")
+    if args.glb != "auto": raise SystemExit("--glb applies to --format vfa2 only")
     if args.method is None: args.method = "zstd" if HAVE_ZSTD else "zlib"
     if args.method == "stored": args.method = "none"
     _check_exp("--block-exp", args.block_exp, 12); _check_exp("--solid-chunk-exp", args.solid_chunk_exp, 16)
@@ -1306,7 +1310,7 @@ def cmd_append_v2(c, args):
           + f"; {len(w.chunks) - old_chunks} new chunk(s), {len(w.entries)} entry(s) in total.")
 
 # append options that only VFA2 has, with their defaults: append to a VFA1 archive refuses them
-V2_APPEND_ONLY = {"filter": "auto", "stl": "auto", "obj": "auto", "3mf": "auto", "ply": "auto", "fbx": "auto", "chunk_exp": 26, "no_dedup": False, "solid": False, "solid_by": "none", "threads": 0,
+V2_APPEND_ONLY = {"filter": "auto", "stl": "auto", "obj": "auto", "3mf": "auto", "ply": "auto", "fbx": "auto", "glb": "auto", "chunk_exp": 26, "no_dedup": False, "solid": False, "solid_by": "none", "threads": 0,
                   "max_ram_mib": 0, "winmeta": False, "posixmeta": False, "xattrs": False, "acl": False,
                   "selinux": False, "sparse": False}
 
@@ -1437,6 +1441,10 @@ def build_argparser():
                           help="VFA2: unpack the arrays inside binary FBX models (.fbx, up to 64 MiB or the chunk size) and compress them with "
                                "vulp-scene, about 40%% smaller than vulp-lz; unpacking runs at about 4 MB/s and gives back the same file byte for "
                                "byte. VFA versions without vulp-scene cannot unpack them. auto (default): only with --method cm")
+        sp.add_argument("--glb", choices=["auto", "on", "off"], default="auto",
+                          help="VFA2: compress the meshes and animations inside GLB models (.glb and .vrm, up to 64 MiB or the chunk size) with "
+                               "vulp-scene, about 40%% smaller than vulp-lz if the model has few pictures inside (pictures do not get smaller); "
+                               "unpacking runs at about 5 MB/s. VFA versions that do not know this cannot unpack them. auto (default): only with --method cm")
         sp.add_argument("--chunk-exp", type=int, default=26, dest="chunk_exp",
                           help="VFA2: chunk size as power of two (default 2^26 = 64 MiB, max 2^30)")
     def add_meta_options(sp):

@@ -30,7 +30,7 @@ reference vulp_ref.py (slow, same results). The writer picks a filter per chunk 
 sample and records why in the index (ROUTING record). Standard library only otherwise, plus 'cryptography' for
 encrypted archives (exactly what VFA1 needs).
 """
-import collections, hashlib, io, itertools, json, os, re, struct, threading, zlib
+import bisect, collections, hashlib, io, itertools, json, os, re, struct, threading, zlib
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
@@ -54,8 +54,9 @@ def _trace(message:str):
 
 MAGIC = b"VFA2"
 END_MAGIC = b"/VFA2"
-SPEC_VERSION = 9            # the VFA2.md revision this code writes (2 = M3: tANS + filters, 3 = M4: vulp-lz + dedup,
-                            # 4 = M5: vulp-cm, 5: vulp-stl, 6: vulp-obj, 7: vulp-3mf, 8: vulp-mesh, 9: vulp-scene)
+SPEC_VERSION = 10           # the VFA2.md revision this code writes (2 = M3: tANS + filters, 3 = M4: vulp-lz + dedup,
+                            # 4 = M5: vulp-cm, 5: vulp-stl, 6: vulp-obj, 7: vulp-3mf, 8: vulp-mesh, 9: vulp-scene,
+                            # 10: GLB in vulp-scene)
 READER_VERSION = 1          # archives whose min_reader_version is above this are refused
 
 HDR = struct.Struct("<4sHHHIIBBBBII16s")      # magic, header_size, spec_version, min_reader, required, optional,
@@ -102,8 +103,9 @@ class Codec:
     def __init__(self, cid, name, encode=None, decode=None):
         self.id, self.name, self.encode, self.decode = cid, name, encode, decode
 
-NATIVE_API = 9                               # vulp.h VULP_VERSION this code needs (2: vulp-lz, cdc; 3: optimal parser;
-                                             # 4: vulp-cm; 5: vulp-stl; 6: vulp-obj; 7: vulp-3mf; 8: vulp-mesh; 9: vulp-scene)
+NATIVE_API = 10                              # vulp.h VULP_VERSION this code needs (2: vulp-lz, cdc; 3: optimal parser;
+                                             # 4: vulp-cm; 5: vulp-stl; 6: vulp-obj; 7: vulp-3mf; 8: vulp-mesh; 9: vulp-scene;
+                                             # 10: unit quaternions in vulp-mesh)
 NATIVE_PROBLEM = ""                          # why the C extension is not used, if it is not
 try:
     import _vulp as _native                  # C codec core (build_vulp.py)
@@ -309,9 +311,9 @@ MESH_CHUNK = 1 << 26                         # writer: largest file for vulp-mes
 MESH_TYPES = {"char": 2, "int8": 2, "uchar": 3, "uint8": 3, "short": 4, "int16": 4, "ushort": 5, "uint16": 5, "int": 6, "int32": 6,
               "uint": 7, "uint32": 7, "float": 0, "float32": 0, "double": 1, "float64": 1}       # PLY names; number types of a layout
 MESH_SIZES = (4, 8, 1, 1, 2, 2, 4, 4, 8)
-ROLE_GEN, ROLE_POS, ROLE_NRM, ROLE_UV, ROLE_COL, ROLE_TAN, ROLE_BIN, ROLE_TRK, ROLE_EDG = range(9)
+ROLE_GEN, ROLE_POS, ROLE_NRM, ROLE_UV, ROLE_COL, ROLE_TAN, ROLE_BIN, ROLE_TRK, ROLE_EDG, ROLE_QUA = range(10)
 
-SCENE_MODEL = 1                              # vulp-scene params: model (1)
+SCENE_MODELS = 1, 2                          # vulp-scene params: model (1; 2 if the layout has an array of role 9)
 SCENE_HEAD, SCENE_PART = struct.Struct("<IIIIB"), 10         # sizes of the image, the rest and the layout, parts, flags; bytes per part
 SCENE_FBX = 1                                # flag: the sizes of FBX nodes stand in for their end positions
 ZLIB_HEADS = (b"\x78\x01", b"\x78\x5e", b"\x78\x9c", b"\x78\xda")
@@ -366,7 +368,7 @@ def _mesh_decode(params, data, raw_size):
 def _scene_decode(params, data, raw_size):
     """The image is made of parts of the file, some of them unpacked, sorted into streams; vulp-mesh codes it."""
     if len(params) < 1: raise VFAError("vulp-scene parameters are missing")
-    if params[0] != SCENE_MODEL:
+    if params[0] not in SCENE_MODELS:
         raise VFAError(f"vulp-scene model {params[0]} is not implemented by this reader (VFA2 spec {SPEC_VERSION}). "
                        "Use a newer VFA.")
     if len(params) != 1: raise VFAError(f"vulp-scene parameters must be 1 byte, not {len(params)}")
@@ -407,7 +409,7 @@ CODERS: Dict[int, Codec] = {0: Codec(0, "stored", _stored_encode, _stored_decode
                             5: Codec(5, "vulp-obj", None, _obj_decode),      # written by Writer2(obj=True) only
                             6: Codec(6, "vulp-3mf", None, _mf_decode),       # written by Writer2(mf=True) only
                             7: Codec(7, "vulp-mesh", None, _mesh_decode),    # written by Writer2(ply=True) only
-                            8: Codec(8, "vulp-scene", None, _scene_decode)}  # written by Writer2(fbx=True) only
+                            8: Codec(8, "vulp-scene", None, _scene_decode)}  # written by Writer2(fbx=True or glb=True) only
 CODER_CM = 2
 CODER_LZ = 3
 CODER_STL = 4
@@ -986,22 +988,142 @@ def _fbx_image(raw, arrays, places, plain, meshes):
     table = b"".join(struct.pack(f"<{len(parts)}{c}", *x) for c, x in zip("BBII", zip(*parts)))
     return b"".join(image), struct.pack(f"<{len(words)}I", *words), table
 
+def _encode_scene_chunk(raw, coder, filt, level, what, arrays, meshes, flags, images, model=1):
+    """Encode raw with vulp-scene, or as an ordinary chunk of `coder` if that does not pay off. images: (image, layout, table
+    of parts), best first; the first one that vulp-mesh takes counts."""
+    fid, fp, info = route(raw, None, CODER_LZ) if filt is None else (*filt, {"why": "forced (--filter)"})
+    other = _encode_chunk(raw, coder, fid, fp, level, info); made = None
+    for image, layout, table in images:
+        made = _native.mesh_encode(image, layout) if len(layout) <= len(image) + 1024 else None
+        if made is not None: break
+    else: return (*other[:5], {**(other[5] or {}), "why": f"{what} model that vulp-scene does not take; {(other[5] or {}).get('why', '')}"})
+    body, rest = made; cid, cparams, packed = _encode_chunk(rest + layout + table, coder, 0, b"", level)[2:5]
+    payload = SCENE_HEAD.pack(len(image), len(rest), len(layout), len(table) // SCENE_PART, flags) + MF_STREAM.pack(cid, len(cparams), len(packed)) + cparams + packed + body
+    sizes = f"vulp-scene {len(payload)} B ({arrays}, {meshes} meshes, {len(rest)} B left to {CODERS[coder].name}), {CODERS[other[2]].name} {len(other[4])} B"
+    if _mesh_wins(payload, other): return 0, b"", CODER_SCENE, bytes((model,)), payload, {"why": f"{what} model; {sizes}: kept vulp-scene"}
+    return (*other[:5], {**(other[5] or {}), "why": f"{what} model, but {sizes}; {(other[5] or {}).get('why', '')}"})
+
 def _encode_fbx_chunk(raw, coder, filt, level):
     """Encode a binary FBX file with vulp-scene, or as an ordinary chunk of `coder` if that does not pay off. A pure worker
     operation like _encode_chunk."""
-    fid, fp, info = route(raw, None, CODER_LZ) if filt is None else (*filt, {"why": "forced (--filter)"})
-    other = _encode_chunk(raw, coder, fid, fp, level, info); raw = bytes(raw); arrays, places, plain, flags = _fbx_split(raw); made = None
-    meshes = list(_fbx_meshes(arrays))
-    for m in (meshes, []) if meshes else ([],):
-        image, layout, table = _fbx_image(raw, arrays, places, plain, m)
-        made = _native.mesh_encode(image, layout) if len(layout) <= len(image) + 1024 else None
-        if made is not None: break
-    else: return (*other[:5], {**(other[5] or {}), "why": f"FBX model that vulp-scene does not take; {(other[5] or {}).get('why', '')}"})
-    body, rest = made; cid, cparams, packed = _encode_chunk(rest + layout + table, coder, 0, b"", level)[2:5]
-    payload = SCENE_HEAD.pack(len(image), len(rest), len(layout), len(table) // SCENE_PART, flags) + MF_STREAM.pack(cid, len(cparams), len(packed)) + cparams + packed + body
-    sizes = f"vulp-scene {len(payload)} B ({len(arrays)} arrays, {len(m)} meshes, {len(rest)} B left to {CODERS[coder].name}), {CODERS[other[2]].name} {len(other[4])} B"
-    if _mesh_wins(payload, other): return 0, b"", CODER_SCENE, bytes((SCENE_MODEL,)), payload, {"why": f"FBX model; {sizes}: kept vulp-scene"}
-    return (*other[:5], {**(other[5] or {}), "why": f"FBX model, but {sizes}; {(other[5] or {}).get('why', '')}"})
+    raw = bytes(raw); arrays, places, plain, flags = _fbx_split(raw); meshes = list(_fbx_meshes(arrays))
+    return _encode_scene_chunk(raw, coder, filt, level, "FBX", f"{len(arrays)} arrays", len(meshes), flags,
+                               (_fbx_image(raw, arrays, places, plain, m) for m in ((meshes, []) if meshes else ([],))))
+
+def is_glb(path, head) -> bool:
+    """A GLB file (binary glTF 2), by its name and its first bytes."""
+    return str(path).lower().endswith((".glb", ".vrm")) and bytes(head[:8]) == b"glTF\2\0\0\0"
+
+GLB_JSON = 1 << 23                            # a longer JSON part is not read (Python needs up to 24 bytes of memory for each of its bytes)
+GLB_TYPES = {5120: 2, 5121: 3, 5122: 4, 5123: 5, 5125: 7, 5126: 0}       # glTF component type -> number type of a layout
+GLB_ORDER = {"NORMAL": 0, "TEXCOORD": 1, "TANGENT": 2, "COLOR": 3, "JOINTS": 4, "WEIGHTS": 5}
+GLB_WIDTH = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT2": 4, "MAT3": 9, "MAT4": 16}
+
+def _glb_arrays(raw):
+    """What the JSON part of a GLB file says: (meshes, each as (vertex arrays, face lists), tables). An array is (role, number
+    type, numbers per row, rows, offset, step). Anything odd is left out. No byte is in two arrays."""
+    if len(raw) < 28 or raw[16:20] != b"JSON": return [], []
+    size = int.from_bytes(raw[12:16], "little"); base = 28 + size
+    if base > len(raw) or size > GLB_JSON: return [], []
+    try: doc = json.loads(raw[20:20 + size])
+    except (ValueError, RecursionError): return [], []
+    used = bytearray(len(raw)); work = 8 * len(raw) + (1 << 20); found = {}; meshes = []; tables = []
+    def sub(d, k, kind):                                   # d[k] if it is of that kind, else an empty one
+        v = d.get(k) if isinstance(d, dict) else None
+        return v if isinstance(v, kind) and not isinstance(v, bool) else kind()
+    views = sub(doc, "bufferViews", list); accessors = sub(doc, "accessors", list)
+    def nth(v, i): return v[i] if isinstance(i, int) and not isinstance(i, bool) and 0 <= i < len(v) and isinstance(v[i], dict) else None
+    def get(i, role=ROLE_GEN, rows=0):                     # accessor i as an array, if it was not taken yet
+        nonlocal work
+        a = nth(accessors, i)
+        if a is None or i in found or "sparse" in a: return None
+        v = nth(views, a.get("bufferView")); ty = GLB_TYPES.get(sub(a, "componentType", int)); nc = GLB_WIDTH.get(sub(a, "type", str)); n = sub(a, "count", int)
+        if v is None or ty is None or nc is None or not 0 < n <= len(raw) or (rows and n != rows) or v.get("buffer", 0) != 0 or "EXT_meshopt_compression" in sub(v, "extensions", dict): return None
+        s = MESH_SIZES[ty]; row = nc * s; step = sub(v, "byteStride", int) or row; o = base + sub(v, "byteOffset", int) + sub(a, "byteOffset", int); end = o + (n - 1) * step + row
+        if (nc == 9 and s < 4) or (nc == 4 and a["type"] == "MAT2" and s < 2) or not row <= step <= 65536 or o < base or end > len(raw): return None
+        work -= row * n
+        if work < 0: return None
+        if step == row:
+            if used.find(1, o, end) >= 0: return None
+            used[o:end] = b"\1" * (end - o)
+        else:
+            if any(used[o + k:end:step].find(1) >= 0 for k in range(row)): return None
+            for k in range(row): used[o + k:end:step] = b"\1" * n
+        if (role in (ROLE_POS, ROLE_NRM) and nc != 3) or (role in (ROLE_POS, ROLE_TRK) and ty) or (role == ROLE_TAN and nc not in (3, 4)) or ty > 5: role = ROLE_GEN
+        found[i] = role, ty, nc, n, o, step
+        return found[i]
+    groups = {}
+    for m in sub(doc, "meshes", list):
+        for p in sub(m, "primitives", list):
+            at = sub(p, "attributes", dict)
+            if isinstance(at.get("POSITION"), int) and "KHR_draco_mesh_compression" not in sub(p, "extensions", dict): groups.setdefault(at["POSITION"], []).append(p)
+    for pos, prims in groups.items():
+        a = get(pos, ROLE_POS)
+        if a is None: continue
+        verts = [a]; faces = []; nv = a[3]
+        for p in prims:
+            x = get(p.get("indices"))
+            if x is None: continue
+            _, ty, nc, n, o, step = x; s = MESH_SIZES[ty]
+            if p.get("mode", 4) == 4 and nc == 1 and n % 3 == 0 and step == s and ty in (3, 5, 7) and max(struct.unpack_from(f"<{n}{'BHI'[s >> 1]}", raw, o)) < nv: faces.append((ty, 3, n // 3, o, 0))
+            else: tables.append(("index", x))
+        wanted = {(GLB_ORDER.get(k.split("_")[0], 9), k, i) for p in prims for k, i in sub(p, "attributes", dict).items() if isinstance(i, int)}
+        for _, name, i in sorted(wanted):
+            x = get(i, {"NORMAL": ROLE_NRM, "TEXCOORD": ROLE_UV, "TANGENT": ROLE_TAN, "COLOR": ROLE_COL}.get(name.split("_")[0], ROLE_GEN), nv)
+            if x is not None: verts.append(x)
+        for p in prims:
+            for t in sub(p, "targets", list):
+                for k in sorted(t) if isinstance(t, dict) else ():
+                    x = get(t[k], ROLE_GEN, nv)
+                    if x is not None: verts.append(x)
+        if a[0] == ROLE_POS and len(verts) <= 256: meshes.append((verts, faces))
+        else: tables += [("vertex", x) for x in verts]; tables += [("index", (ROLE_GEN, f[0], 1, f[2] * 3, f[3], MESH_SIZES[f[0]])) for f in faces]
+    for anim in sub(doc, "animations", list):
+        path = {c.get("sampler"): sub(sub(c, "target", dict), "path", str) for c in sub(anim, "channels", list) if isinstance(c, dict) and isinstance(c.get("sampler"), int)}
+        for i, s in enumerate(sub(anim, "samplers", list)):
+            if not isinstance(s, dict): continue
+            x = get(s.get("input"), ROLE_TRK)
+            if x is not None: tables.append(("time", x))
+            x = get(s.get("output"), ROLE_TRK)
+            if x is not None: tables.append((path.get(i, ""), (ROLE_QUA, *x[1:]) if path.get(i) == "rotation" and x[2] == 4 and not x[1] else x))
+    for i in range(len(accessors)):
+        x = get(i)
+        if x is not None: tables.append(("", x))
+    return meshes, tables
+
+def _glb_image(raw, meshes, tables):
+    """The image, the layout and the table of parts, as _fbx_image makes them. Stream 0 is the file without the arrays that
+    belong to no mesh; of those, arrays of one kind and type form one stream and one table."""
+    groups = {}
+    for kind, (role, ty, nc, n, o, step) in tables:
+        if step == nc * MESH_SIZES[ty] and n * step >= 16: groups.setdefault((kind, role, ty, nc), []).append((o, n * step))
+    groups = {k: sorted(v) for k, v in list(groups.items())[:255]}; cut = sorted((o, size, s) for s, v in enumerate(groups.values(), 1) for o, size in v)
+    room = len(raw) // 32                                  # (the decoder takes one part per 16 bytes)
+    if 2 * len(cut) > room: groups = {}; cut = []
+    parts = []; image = [bytearray() for _ in range(len(groups) + 1)]; done = 0; starts = [0]; gone = [0]
+    for o, size, s in cut:
+        if o > done: parts.append((0, 0, o - done, 0)); image[0] += raw[done:o]
+        parts.append((0, s, size, 0)); image[s] += raw[o:o + size]; done = o + size; starts.append(done); gone.append(gone[-1] + size)
+    if len(raw) > done: parts.append((0, 0, len(raw) - done, 0)); image[0] += raw[done:]
+    def place(o): return o - gone[bisect.bisect_right(starts, o) - 1]
+    words = []
+    for verts, faces in meshes:
+        words += (1, len(verts), 0, len(faces))
+        for role, ty, nc, n, o, step in verts: words += _array(role, ty, False, nc, n, place(o), step)
+        for ty, k, n, o, gap in faces: words += (ty, k, n, place(o), gap)
+    at = len(image[0])
+    for (kind, role, ty, nc), v in groups.items():
+        size = sum(x[1] for x in v); words += (0, *_array(role, ty, False, nc, size // (nc * MESH_SIZES[ty]), at, 0)); at += size
+    table = b"".join(struct.pack(f"<{len(parts)}{c}", *x) for c, x in zip("BBII", zip(*parts)))
+    return b"".join(image), struct.pack(f"<{len(words)}I", *words), table
+
+def _encode_glb_chunk(raw, coder, filt, level):
+    """Encode a GLB file with vulp-scene, or as an ordinary chunk of `coder` if that does not pay off. A pure worker
+    operation like _encode_chunk."""
+    raw = bytes(raw); meshes, tables = _glb_arrays(raw)
+    return _encode_scene_chunk(raw, coder, filt, level, "GLB", f"{sum(len(m[0]) + len(m[1]) for m in meshes) + len(tables)} arrays", len(meshes), 0,
+                               (_glb_image(raw, m, t) for m, t in ((meshes, tables), ([], tables)) if m or t),
+                               2 if any(x[1][0] == ROLE_QUA for x in tables) else 1)
 
 # ---------------------------------------------------------------- writer
 
@@ -1019,7 +1141,7 @@ class Writer2:
                  header_extra: bytes = b"", min_reader: int = 1, required_extra: int = 0, cdc: bool = False,
                  progress: Optional[Callable[[int], None]] = None, executor=None, max_pending: int = 1,
                  base: "Optional[Archive2]" = None, stl: bool = False, obj: bool = False,
-                 mf: bool = False, ply: bool = False, fbx: bool = False):
+                 mf: bool = False, ply: bool = False, fbx: bool = False, glb: bool = False):
         """coder: 0 stored, 1 vulp-tans. filt: a filter id, an (id, params) tuple, or None = choose per chunk
         (classify(); needs a real coder). A chunk the coder cannot shrink is stored instead.
         header_extra / min_reader / required_extra exist so tests can write what a future VFA would.
@@ -1031,13 +1153,14 @@ class Writer2:
         obj: the same for OBJ files with vulp-obj.
         mf: the same for 3MF files with vulp-3mf.
         ply: the same for binary PLY files with vulp-mesh.
-        fbx: the same for binary FBX files with vulp-scene."""
+        fbx: the same for binary FBX files with vulp-scene. glb: the same for GLB files."""
         if ply and coder not in (CODER_LZ, CODER_CM): raise ValueError("ply needs coder vulp-lz or vulp-cm")
+        if glb and coder not in (CODER_LZ, CODER_CM): raise ValueError("glb needs coder vulp-lz or vulp-cm")
         if fbx and coder not in (CODER_LZ, CODER_CM): raise ValueError("fbx needs coder vulp-lz or vulp-cm")
         if obj and coder not in (CODER_LZ, CODER_CM): raise ValueError("obj needs coder vulp-lz or vulp-cm")
         if mf and coder not in (CODER_LZ, CODER_CM): raise ValueError("mf needs coder vulp-lz or vulp-cm")
         if stl and coder not in (CODER_LZ, CODER_CM): raise ValueError("stl needs coder vulp-lz or vulp-cm")
-        self.stl = stl; self.obj = obj; self.mf = mf; self.ply = ply; self.fbx = fbx
+        self.stl = stl; self.obj = obj; self.mf = mf; self.ply = ply; self.fbx = fbx; self.glb = glb
         if not (1 << 12) <= chunk_size <= MAX_CHUNK: raise ValueError("chunk_size must be 4 KiB .. 1 GiB")
         if coder not in CODERS or CODERS[coder].encode is None: raise ValueError(f"coder {coder} cannot encode")
         if isinstance(filt, int): filt = (filt, b"")
@@ -1208,8 +1331,8 @@ class Writer2:
 
     def _chunk(self, raw, mesh=None) -> int:
         """Write raw as a chunk, unless it is stored already; returns its index. mesh: (function, arguments) for a
-        chunk with a mesh coder of its own: _encode_stl_chunk, _encode_obj_chunk, _encode_3mf_chunk, _encode_ply_chunk or
-        _encode_fbx_chunk."""
+        chunk with a mesh coder of its own: _encode_stl_chunk, _encode_obj_chunk, _encode_3mf_chunk, _encode_ply_chunk,
+        _encode_fbx_chunk or _encode_glb_chunk."""
         h = hashlib.sha256(raw).digest() if self.dedup else None
         if h is not None and h in self.by_hash:
             idx = self.by_hash[h]
@@ -1361,6 +1484,7 @@ class Writer2:
         if self.mf: self._add_whole(e, src, is_3mf, MF_CHUNK, _encode_3mf_chunk)
         if self.ply: self._add_whole(e, src, is_ply, MESH_CHUNK, _encode_ply_chunk)
         if self.fbx: self._add_whole(e, src, is_fbx, MESH_CHUNK, _encode_fbx_chunk)
+        if self.glb: self._add_whole(e, src, is_glb, MESH_CHUNK, _encode_glb_chunk)
         if not self.cdc:
             while True:
                 b = src.read(piece)
