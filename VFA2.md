@@ -18,6 +18,8 @@ lacks. Dedup needs no reader support at all; it is expressed with ordinary index
   `sfi_stub.py` and `vfa_viewer.py` all go through it.
 - `vfa c --format vfa2` writes VFA2.
 - `vfa a` appends to a VFA2 archive (see *Appending*).
+- `vfa c --recovery 5` and `vfa rr` put recovery data in front of an archive, and `vfa r` repairs a damaged one with it (see
+  *Recovery data*, `vfa2_recovery.py`). That is not a revision of its own: the archive is the same with and without it.
 - `test_vfa.py --format vfa2` is the correctness harness.
 
 All integers are little-endian. "CRC32" means the zlib/IEEE CRC-32.
@@ -38,7 +40,7 @@ All integers are little-endian. "CRC32" means the zlib/IEEE CRC-32.
    - the whole archive: a SHA-256 digest
    - encrypted archives: AES-256-GCM over every payload, with the cleartext frame header as associated data
 4. **Streaming write.** The writer never seeks: header first, chunks as they fill, index and footer last. The
-   output can be a pipe.
+   output can be a pipe. (Recovery data is the exception: it is computed from the finished file and put in front of it.)
 5. **The SFX/SFI/VFA1 conventions are kept.** The footer comes last; offsets are measured from the start of the
    archive (so `copy /b stub + a.vfa` works); the optional SFI manifest sits in front. New: the archive is still
    found after `signtool sign` appends an Authenticode certificate (see *Locating the archive*).
@@ -302,6 +304,8 @@ u32 footer CRC32   "/VFA2"
 3. `end − 5 .. end` must read `/VFA2`. `/VFA1` means a VFA1 archive; `open_container()` dispatches on this.
 4. Read the footer; `archive_start = end − archive_len`; the header magic must be there.
 5. An SFI manifest (`[JSON][u32 len]["/VFIM1"]`) may sit immediately before `archive_start`, exactly as in VFA1.
+6. Recovery data may sit immediately before that (see *Recovery data*). A reader that does not know it takes it for a part of
+   the program in front of the archive, which every reader skips.
 
 ### vulp-cm (coder 2)
 
@@ -705,8 +709,84 @@ What `vfa a` (`Writer2(base=...)`) does:
   the old archive's segment fingerprints are not stored.
 - The compression options are those of `vfa c`, with the same defaults; they apply to the new chunks only. The
   archive does not record the options it was created with, so an archive made with `--method cm` needs it again here.
+- **Recovery data** is computed again for the whole new archive, with the percentage it had; `--recovery` changes that, and
+  `--recovery 0` leaves it out. An append is refused while the recovery data is damaged at its end (`vfa r` or `vfa rr` first).
 - Refused: SFX/SFI and signed executables (append to the plain `.vfa` and pack again), and additions that would make
   the archive unextractable (unsafe paths, or a path that is both a file and a directory).
+
+## Recovery data
+
+Optional (`vfa c --recovery PERCENT`, or `vfa rr` for an existing archive). Extra data from which damaged parts of the archive
+can be computed again, bit for bit:
+
+```
+[program][recovery packets][manifest][archive]          program and manifest: only in an SFX or SFI
+```
+
+**Why in front.** Every VFA2 reader, from the first one on, finds the archive from the end of the file and skips whatever is
+in front of it. So older versions list, test and extract an archive with recovery data as if it had none (and those that
+can append refuse to, as they do for an SFX). The archive itself does not change by a byte: its digest, signature layout
+and offsets stay valid, and removing the packets gives back the plain archive. The data covers the archive as it is
+stored, so an encrypted archive is repaired without its password, and the packets reveal nothing that the encrypted bytes
+do not. And a download that breaks off loses the end of the file, not the recovery data.
+
+**Blocks and groups.** The archive, header to footer, `L` bytes, is cut into `n = ceil(L / B)` blocks of `B = 2^b` bytes
+(9 ≤ b ≤ 15); the last one is padded with zeros for the computation. Block `i` belongs to group `i mod G`, as its data
+block number `floor(i / G)`. Every group counts as `K = ceil(n / G)` data blocks; one that a smaller group lacks is zeros.
+Each group has `M` parity blocks, `K + M ≤ 255`. Neighbouring blocks are in different groups, so damage in one place is
+shared among all of them: **any `M · G − 1` blocks' length of damage in one place can be repaired, wherever it is**, in the
+archive, the packets or both. (If the damage takes every packet of a very small archive, the archive itself is whole.)
+Scattered damage can be repaired as long as no group loses more blocks than it has parity blocks left.
+
+**Parity.** Arithmetic in GF(2^8) with the polynomial x^8 + x^4 + x^3 + x^2 + 1 (0x11d). Byte `j` of parity block `r` is the
+sum (xor) over the data blocks `c` of `D_c[j] / ((255 − r) xor c)`. This is a Cauchy matrix: any `e` lost data blocks can be
+computed from the other data blocks and any `e` parity blocks of the group.
+
+**Packets.** `M · G` packets of equal size, in order of their number. Packet `p` has parity block `floor(p / G)` of group
+`p mod G`:
+
+| size | field | rule |
+|---|---|---|
+| 4 | magic | `VFR1` |
+| 1, 1, 1 | u8 K, u8 M, u8 b | as above |
+| 1 | u8 percent | what the writer was asked for; `vfa a` uses it again |
+| 4 | u32 G | at most n |
+| 8 | u64 p | |
+| 66 | footer | a copy of the archive's footer: `L`, the SHA-256 digest, and which archive this belongs to |
+| 2 | reserved | 0 |
+| 4 · K | K × u32 | CRC32 of each data block of this group, with its padding |
+| B | parity block | |
+| 4 | u32 CRC32 | over everything before it |
+| 4 | u32 packet size | |
+| 5 | end magic | `/VFR1` |
+
+A packet whose fields do not fit together (`G > n`, `K ≠ ceil(n / G)`, a damaged footer, a wrong CRC32) is ignored. Every packet
+describes the whole set, so any one that is left is enough to find out how the file was laid out.
+
+**Writer.** With percentage `P`: at most `floor(25500 / (100 + P))` data blocks in a group, `M = ceil(K · P / 100)` but at
+least 2, and blocks from 512 bytes to 32 KiB, as small as possible while the packets' other fields stay below a quarter of a
+block and there are at most 16 groups. Readers accept any values within the rules. In practice 5% costs 5.5 to 6% of a large
+archive, and relatively more below about 100 KB.
+
+**Readers** look only at the packet directly before the archive (or its manifest) to know that there is recovery data. `vfa t`
+checks all packets.
+
+**Repair** (`vfa r`) never changes the damaged file; it writes a second one.
+1. It searches the file for packets. The first good one decides which set it is: an archive stored inside this one may have
+   packets of its own, but they come later.
+2. It looks for every block, by its CRC32, where the archive should be: after the packets or a manifest, and counted back from
+   the end of the file. So it also copes with a file whose beginning or end is missing, or in which bytes were lost or inserted
+   in one place.
+3. It computes the lost blocks, then writes the packets anew. The result must match the SHA-256 digest in the footer;
+   otherwise it is deleted. So a repair gives back exactly the original archive, or an error.
+
+**Limits.** The program and the manifest of an SFX or SFI are not covered; they are copied as they are. If more is damaged
+than can be repaired, nothing is written. Recovery data is against accidents: like the digest, anyone who changes an archive
+can make it anew (see the next section).
+
+**Cost** (measured, 2 GB, 4 cores, `--recovery 5`): 2.4 s more to create, 9 s to repair 90 MB of damage, and about 128 MiB of
+memory at most. Above 100 MB or so, the size of the archive makes no difference to the memory, apart from 4 bytes per block
+during a repair.
 
 ## What the checks do and do not protect against
 
@@ -819,6 +899,8 @@ What `vfa a` (`Writer2(base=...)`) does:
   it stays reserved.
 - **Small or sparse blocks fall back to RAW:** the TANS frequency table is stored densely up to the highest symbol
   present (≤ 256 entries, 1–2 bytes each), about 0.2% of a 128 KiB block.
+- **Recovery data covers the archive only**, not the program of a self-extractor, and is not used while extracting: a damaged
+  archive is repaired first (`vfa r`).
 - **Append rewrites the file** (see *Appending*) and never reclaims the space of replaced files.
 - The container code (framing, index, CRCs) is Python; the codecs are C. Without the `_vulp` extension VFA2
   decodes with `vulp_ref.py`, correctly but at roughly 1 MB/s (vulp-cm: a few KB/s; vulp-stl, vulp-obj, vulp-3mf, vulp-mesh and vulp-scene: about 20 KB/s).
