@@ -29,7 +29,7 @@
  * transcription of the decoder.
  *
  * Bounds: line and number counts are checked against the size of the output before anything is allocated for them,
- * the number of open edges is limited, and every list walk stops after WALK steps.
+ * the number of templates and of open edges is limited, and every list walk stops after WALK steps.
  */
 #include <stdlib.h>
 #include <string.h>
@@ -38,6 +38,7 @@
 #define NIN 7                       /* mixer inputs: six contexts and a bias */
 #define NSETS 3640                  /* mixer weight sets, chosen by the kind of decision */
 #define WALK 64
+#define PROBES 4096                 /* encoder: longest search in a hash table. Only a file made to collide needs more; it is refused */
 #define NONE 0xFFFFFFFFu
 #define LIM ((int64_t)1000000000000000000)       /* largest |s| */
 #define F32_LIM 0x7f7fffff
@@ -47,6 +48,8 @@
 #define MAXTOK 64                   /* longest number, in characters */
 #define HEAD 26
 #define ONE30 ((int64_t)1 << 30)
+#define TBLK 1024                   /* templates per block of memory */
+#define MAXTPL(n) ((n) / 3 + 65792)     /* most different templates in n bytes: 256 + 65536 of one and two bytes, the rest longer */
 
 enum { FIXED, FREE, F32 };          /* Fmt.kind */
 enum { LIT, ROWV, ROWT, ROWN, ROWF, ROWL };     /* what a template is: ROWF a face, ROWL a line through vertices */
@@ -89,8 +92,8 @@ typedef struct {                    /* the rows of one kind: 0 positions, 1 text
     int64_t *s; uint8_t *fl, *done; /* an exception's s is where its text is: offset << 8 | length */
     uint32_t eq[MAXNC], kh, pc; int64_t pv[2], ps[3]; int nbh[MAXNC], eh[MAXNC], dh[MAXNC];
 } Group;
-typedef struct { size_t off; uint32_t len; int type, nn, nc, k, tx, nx, rel; } Tpl;
-                                    /* nc corners of k numbers; tx, nx: where vt and vn are; rel: counted back from the last row */
+typedef struct { uint32_t off, len, type : 3, nn : 10, nc : 10, k : 2, tx : 1, nx : 2, rel : 1; } Tpl;     /* small: a file can have one per line */
+                                    /* nn numbers; nc corners of k numbers; tx, nx: where vt and vn are; rel: counted back from the last row */
 typedef struct { uint32_t to, from, third, onext, oprev, inext, iprev, at[2][3]; } Edge;    /* at: vt/vn at to, from, third */
 
 typedef struct {
@@ -101,7 +104,7 @@ typedef struct {
     int tbits, pbits; uint32_t *t; int32_t w[NSETS][NIN]; uint32_t cx[6]; int lastnb;
     /* lines */
     const uint8_t *src; uint8_t *txt; size_t ntxt, ctxt, room;  /* src: the text s and off point into (encoder: the file) */
-    Tpl *tpl; uint32_t ntpl, ctpl, *rec, nrec, crec;
+    Tpl **tpl; uint32_t ntpl, ctpl, *rec, nrec, crec;
     /* mesh */
     Group g[4]; int welded, rawn;   /* welded: no two vertices are equal; rawn: normals are not unit vectors */
     uint32_t *f; size_t nf, cf;     /* face numbers in file order, from 0 */
@@ -111,6 +114,8 @@ typedef struct {
     int64_t *seen;
     uint32_t p1[3], p2[3], np, lastl, hist, pat, maxr[3], ah[3], lastat[2], lastuv;
 } Z;
+
+static inline Tpl *tplat(const Z *z, uint32_t i) { return &z->tpl[i / TBLK][i % TBLK]; }
 
 /* ---- decisions, as in vulp_stl.c */
 
@@ -197,7 +202,7 @@ static size_t text(Z *z, size_t off, uint32_t *len, int kind)
     if (!z->enc) {
         off = z->ntxt;
         if (off + (size_t)n > z->ctxt) {
-            size_t c = (off + (size_t)n) * 2;
+            size_t c = (off + (size_t)n) / 2 * 3 + 64;
             uint8_t *q;
             if (c > 2 * z->n) c = 2 * z->n;
             q = (uint8_t *)realloc(z->txt, c);
@@ -205,6 +210,10 @@ static size_t text(Z *z, size_t off, uint32_t *len, int kind)
             z->src = z->txt = q; z->ctxt = c;
         }
         z->ntxt += (size_t)n;
+        if (kind) {                                         /* the template has paid for one character */
+            if ((size_t)n - 1 > z->room) { z->bad = 1; *len = 0; return 0; }
+            z->room -= (size_t)n - 1;
+        }
     }
     for (i = 0; i < (size_t)n && !z->bad; i++) {
         int c = z->enc ? z->src[off + i] : 0, node = 1, k;
@@ -750,7 +759,7 @@ static void sums(Z *z, const int64_t *pos, int64_t *sum, int64_t *vsum, uint32_t
     size_t fp = 0;
     int64_t u[MAXC][3], N[3], c[3], nn[3], a[3], b[3];
     for (l = 0; l < z->nrec; l++) {
-        const Tpl *T = &z->tpl[z->rec[l]];
+        const Tpl *T = tplat(z, z->rec[l]);
         const uint32_t *f = z->f + fp;
         int n = T->nc, k = T->k, i, j, t = 0;
         if (T->type == ROWL) fp += (size_t)T->nn;
@@ -907,13 +916,14 @@ static int tpl_parse(Tpl *T, const uint8_t *s, uint32_t len, int syntax)
         T->type = tag(s, len); T->nn = T->nc = 3; T->k = 1;
         return T->type != LIT && c == 3 && N == 1;
     }
-    T->nn = (int)c; T->rel = N == 2;
+    T->nn = c; T->rel = N == 2;
     if (T->rel && s[0] != 'f' && s[0] != 'l') return 0;
     if (s[0] == 'l' && s[1] == ' ') {
         T->type = ROWL; T->k = 1; T->nc = T->nn;
         for (i = 2; i + 1 < len; i++) if (s[i] == N && s[i + 1] == N) return 0;
         return c <= MAXC;
     }
+    if (s[0] == 'v') for (i = 2; i + 1 < len; i++) if (s[i] == N && s[i + 1] == N) return 0;
     if (s[0] == 'v' && (s[1] == ' ' || s[1] == '\t')) { T->type = ROWV; return c >= 3 && c <= 3 + MAXNC; }
     if (s[0] == 'v' && s[1] == 't' && s[2] == ' ') { T->type = ROWT; return c <= MAXNC; }
     if (s[0] == 'v' && s[1] == 'n' && s[2] == ' ') { T->type = ROWN; return c == 3; }
@@ -930,7 +940,7 @@ static int tpl_parse(Tpl *T, const uint8_t *s, uint32_t len, int syntax)
         if (shape && q != shape) return 0;
         shape = q; T->nc++;
     }
-    T->k = shape == 1 || shape == 5 ? 1 : shape == 4 ? 3 : 2; T->tx = shape == 2 || shape == 4; T->nx = shape == 3 ? 1 : shape == 4 ? 2 : 0;
+    T->k = shape == 1 || shape == 5 ? 1u : shape == 4 ? 3u : 2u; T->tx = shape == 2 || shape == 4; T->nx = shape == 3 ? 1u : shape == 4 ? 2u : 0u;
     return T->nc >= 3 && T->nc <= MAXC;
 }
 
@@ -941,13 +951,14 @@ static int tpl_fits(const Z *z, const Tpl *T)               /* the numbers per r
 
 static int tpl_add(Z *z, const Tpl *T)
 {
-    if (z->ntpl == z->ctpl) {
-        uint32_t c = z->ctpl ? z->ctpl * 2 : 64;
-        Tpl *q = (Tpl *)realloc(z->tpl, (size_t)c * sizeof(Tpl));
-        if (!q) { z->bad = z->nomem = 1; return 0; }
-        z->tpl = q; z->ctpl = c;
+    if (z->ntpl == z->ctpl * TBLK) {                        /* in blocks, so that no copy is made to grow */
+        Tpl **q = z->tpl;
+        if (!(z->ctpl & (z->ctpl - 1))) q = (Tpl **)realloc(z->tpl, (size_t)(z->ctpl ? z->ctpl * 2 : 1) * sizeof(Tpl *));
+        if (q) { z->tpl = q; q[z->ctpl] = (Tpl *)malloc(TBLK * sizeof(Tpl)); }
+        if (!q || !q[z->ctpl]) { z->bad = z->nomem = 1; return 0; }
+        z->ctpl++;
     }
-    z->tpl[z->ntpl++] = *T;
+    *tplat(z, z->ntpl++) = *T;
     return 1;
 }
 
@@ -956,8 +967,8 @@ static int tpl_add(Z *z, const Tpl *T)
 static void lines(Z *z)
 {
     uint32_t *s1 = (uint32_t *)calloc((size_t)2 << 16, 4), *s2 = s1 + 65536, *cx = z->cx, a = 0, b = 0, c = 0, h = 0, l, known = 0;
-    size_t room = z->n;
     if (!s1) { z->bad = z->nomem = 1; return; }
+    z->room = z->n;
     for (l = 0; l < z->nrec && !z->bad; l++) {
         uint32_t k1 = hm(a, b) >> 16, k2 = hm(hm(a, b), c) >> 16, g2 = s2[k2], g1 = s1[k1], t = z->enc ? z->rec[l] : 0;
         const Tpl *T;
@@ -976,18 +987,19 @@ static void lines(Z *z)
             t = (uint32_t)v;
             if (t == known) {
                 Tpl N;
-                if (z->enc) { N = z->tpl[t]; text(z, N.off, &N.len, 0); }
+                if (z->enc) { uint32_t len; N = *tplat(z, t); len = N.len; text(z, N.off, &len, 0); }
                 else {
-                    N.len = 0; N.off = text(z, 0, &N.len, 0);
-                    if (z->bad || !tpl_parse(&N, z->src + N.off, N.len, z->syntax) || !tpl_fits(z, &N) || !tpl_add(z, &N)) { z->bad = 1; break; }
+                    uint32_t len = 0;
+                    N.off = (uint32_t)text(z, 0, &len, 0); N.len = len;
+                    if (z->bad || z->ntpl >= MAXTPL(z->n) || !tpl_parse(&N, z->src + N.off, N.len, z->syntax) || !tpl_fits(z, &N) || !tpl_add(z, &N)) { z->bad = 1; break; }
                 }
                 known++;
             }
         }
         if (t >= known) { z->bad = 1; break; }
-        T = &z->tpl[t];
-        if (T->len > room) { z->bad = 1; break; }           /* every number is at least one character long */
-        room -= T->len;
+        T = tplat(z, t);
+        if (T->len > z->room) { z->bad = 1; break; }           /* every number is at least one character long */
+        z->room -= T->len;
         if (!z->enc) {
             z->rec[l] = t;
             if (T->type >= ROWF) z->nf += (size_t)T->nn;
@@ -1006,6 +1018,7 @@ static void z_free(Z *z)
     int i;
     if (!z) return;
     for (i = 0; i < 4; i++) { free(z->g[i].s); free(z->g[i].fl); free(z->g[i].done); }
+    for (i = 0; (uint32_t)i < z->ctpl; i++) free(z->tpl[i]);
     free(z->t); free(z->txt); free(z->tpl); free(z->rec); free(z->f); free(z->c2r); free(z->r2c); free(z->eo); free(z->ei);
     free(z->at[0]); free(z->at[1]); free(z->canon); free(z->seenc); free(z->e); free(z->seen); free(z);
 }
@@ -1062,7 +1075,7 @@ static void body(Z *z)
     z->e = (Edge *)malloc(z->ecap * sizeof(Edge));
     if (!z->e) z->bad = z->nomem = 1;
     for (l = 0; l < z->nrec && !z->bad; l++) {
-        const Tpl *T = &z->tpl[z->rec[l]];
+        const Tpl *T = tplat(z, z->rec[l]);
         if (T->type < ROWF) continue;
         if (!z->g[0].n) { z->bad = 1; return; }
         if (T->type == ROWF) face(z, T, z->f + fp); else poly(z, T, z->f + fp);
@@ -1073,7 +1086,10 @@ static void body(Z *z)
         if (k == 2) continue;
         for (l = 0; l < g->n && !z->bad; l++) if (!g->done[l]) row(z, k, l, l ? l - 1 : NONE, l > 1 ? l - 2 : NONE, NONE, 2);
     }
-    if (!z->bad && z->g[2].n) normals(z);
+    if (z->bad || !z->g[2].n) return;
+    free(z->eo); free(z->ei); free(z->at[0]); free(z->at[1]); free(z->c2r); free(z->e);     /* make room for the sums */
+    z->eo = z->ei = z->at[0] = z->at[1] = z->c2r = NULL; z->e = NULL;
+    normals(z);
 }
 
 /* ---- decoder */
@@ -1085,7 +1101,7 @@ static int render(Z *z, uint8_t *out)
     int faces = 0;
     char b[MAXTOK + 32];
     for (l = 0; l < z->nrec; l++) {
-        const Tpl *T = &z->tpl[z->rec[l]];
+        const Tpl *T = tplat(z, z->rec[l]);
         const uint8_t *s = z->src + T->off;
         int c = 0, n;
         if (z->syntax && T->type == ROWV && faces) { base = rows[0]; faces = 0; }
@@ -1321,7 +1337,7 @@ static int hash_grow(Z *z, Hash *H)                         /* a table for more 
     H->h = (uint32_t *)words(z, n, 255); H->mask = n - 1;
     if (!H->h) return 0;
     for (i = 0; i < z->ntpl; i++) {
-        for (q = text_hash(z->txt + z->tpl[i].off, z->tpl[i].len) & H->mask; H->h[q] != NONE; ) q = (q + 1) & H->mask;
+        for (q = text_hash(z->txt + tplat(z, i)->off, tplat(z, i)->len) & H->mask; H->h[q] != NONE; ) q = (q + 1) & H->mask;
         H->h[q] = i;
     }
     return 1;
@@ -1329,15 +1345,16 @@ static int hash_grow(Z *z, Hash *H)                         /* a table for more 
 
 static int find_tpl(Z *z, Hash *H, const uint8_t *s, uint32_t len, const Tpl *T)     /* its number; new ones are added */
 {
-    uint32_t h = text_hash(s, len), q;
+    uint32_t h = text_hash(s, len), q, left = PROBES;
     if (z->ntpl * 2 > H->mask && !hash_grow(z, H)) return -1;
     for (q = h & H->mask; H->h[q] != NONE; q = (q + 1) & H->mask) {
-        const Tpl *o = &z->tpl[H->h[q]];
+        const Tpl *o = tplat(z, H->h[q]);
         if (o->len == len && !memcmp(z->txt + o->off, s, len)) return (int)H->h[q];
+        if (!--left) { z->bad = 1; return -1; }
     }
     {
         Tpl N = *T;
-        N.off = z->ntxt; N.len = len;
+        N.off = (uint32_t)z->ntxt; N.len = len;
         memcpy(z->txt + z->ntxt, s, len); z->ntxt += len;
         if (!tpl_add(z, &N)) return -1;
         H->h[q] = z->ntpl - 1;
@@ -1382,7 +1399,7 @@ static void parse(Z *z, const uint8_t *in, size_t n)
     }
     for (i = 0; i < n && !z->bad; i = e) {
         const uint8_t *s = t;
-        Tpl T;
+        Tpl T = {0};
         e = line_end(in, i, n, z->syntax);
         k = z->syntax ? split_xml(in + i, e - i, t, &tl, tok, &nt) : split(in + i, e - i, t, &tl, tok, &nt);
         if (k != LIT && (!nt || !tpl_parse(&T, t, tl, z->syntax) || T.type != k || !tpl_fits(z, &T))) k = LIT;
@@ -1423,13 +1440,15 @@ static void survey(Z *z)
     if (z->bad) { free(h); return; }
     for (i = 0; i < g->n; i++) {
         size_t a = (size_t)i * 3;
+        int left = PROBES;
         z->canon[i] = i;
         for (q = 0, k = 0; k < 3; k++) {
             int64_t s = g->s[a + (size_t)k], j;
             if (!(g->fl[a + (size_t)k] & EXC)) q = hm(q, h64(s));
             else for (j = 0; j < (s & 255); j++) q = hm(q, z->src[(s >> 8) + j]);
         }
-        for (q &= mask; h[q] != NONE && !same(z, g, (size_t)h[q] * 3, a); ) q = (q + 1) & mask;
+        for (q &= mask; h[q] != NONE && !same(z, g, (size_t)h[q] * 3, a) && left; left--) q = (q + 1) & mask;
+        if (!left) { z->bad = 1; break; }
         if (h[q] == NONE) h[q] = i; else { z->canon[i] = h[q]; z->welded = 0; }
     }
     free(h);

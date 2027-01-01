@@ -25,7 +25,7 @@ What "pass" means:
                 floating-point instruction in the compiled object; sanitizer (ASan+UBSan) fuzz of the C decoder
 Failing fuzz inputs are saved to ./fuzz_failures/ for reproduction.
 """
-import os, re, sys, io, json, struct, shutil, hashlib, random, tempfile, subprocess, pathlib, time, contextlib, traceback, argparse
+import itertools, os, re, sys, io, json, struct, shutil, hashlib, random, tempfile, subprocess, pathlib, time, contextlib, traceback, argparse
 import multiprocessing as mp
 from typing import Tuple
 
@@ -1627,6 +1627,38 @@ def obj_text(n, fmt="%.6f", quads=False, form="v/t/n", seed=1, colour=False, crl
         out.append("f " + " ".join(form.replace("v", str(ix(v, len(pos)))).replace("t", str(ix(t, len(uvl)))).replace("n", str(ix(v, len(pos)))) for v, t in f))
     return ("\r\n" if crlf else "\n").join(out + [""]).encode()
 
+def obj_payload(formats, templates, exceptions, n):
+    """A vulp-obj payload by hand: one line per template, all new, and every number an exception. The reference decoder runs
+    backwards: it is told each decision, and the bytes it would read are written down."""
+    import vulp_ref as R
+    class Out(bytearray):
+        def __len__(self): return 1 << 30
+        def __getitem__(self, i):
+            if isinstance(i, slice) or i < 30: return head[i]
+            out.append(z.x2 >> 24); return 0
+    class W(R._OBJ):
+        plan = (); texts = None
+        def bit(self, nc, ms):
+            b = self.plan.pop(0) if self.plan else int(ms == 2900)      # 2900: is this number an exception?
+            self.x = self.x1 if b else self.x2; return super().bit(nc, ms)
+        def num(self, id, a, b, c):
+            v = self.val; nb = v.bit_length(); self.plan = [nb >> i & 1 for i in range(5, -1, -1)] + ([0] + [v >> i & 1 for i in range(nb - 2, -1, -1)] if nb else [])
+            return super().num(id, a, b, c)
+        def text(self, kind):
+            s = self.texts.pop(0); self.val = len(s); get = self.num
+            def num(*a): r = get(*a); self.plan = [c >> i & 1 for c in s for i in range(7, -1, -1)]; return r
+            self.num = num
+            try: return super().text(kind)
+            finally: del self.num; self.val = len(self.tpl) + 1
+    head = struct.pack("<IBB", len(templates), 0, 0) + formats + bytes(4); out = bytearray(); z = W(head, n); z.p = Out(); z.val = 0; z.texts = [*templates, *exceptions]
+    try: z.run()
+    except ValueError: pass                               # it refuses what it has just written
+    return head[:26] + bytes(out) + z.x1.to_bytes(4, "big")
+
+def _try(f, *a):
+    try: return f(*a)
+    except ValueError: return None
+
 def t2_obj(work, quick):
     import vfa2 as V2, vulp_ref as R
     try: import _vulp as C
@@ -1682,6 +1714,25 @@ def t2_obj(work, quick):
         if res[0] != res[1]: disagree.append((it, how))
     check(f"vfa2 obj: corrupted payloads never crash either decoder {stats}", not crash, str(crash[:3]))
     check("vfa2 obj: C and reference decoders agree on corrupted payloads (accept/refuse and bytes)", not disagree, str(disagree[:5]))
+    # payloads no encoder writes, which would take far more memory than their size allows
+    T3 = b"v \1 \1 \1\n"; fmt = bytes((0, 0, 0, 0, 3)) + bytes((0, 0, 0, 0, 0)) + bytes((0, 0, 0, 0, 3)) + bytes(5); exc = b"12345678901234567890"
+    made = {"good": (obj_payload(fmt, [T3], [exc] * 3, 65), 65), "numbers that touch": (obj_payload(fmt, [b"v \1\1\1\n"], [exc] * 3, 63), 63),
+            "more text than the file holds": (obj_payload(fmt, [T3], [exc] * 3, 40), 40)}
+    got = {nm: [_try(impl.obj_decode, *a) for impl in (C, R)] for nm, a in made.items()}
+    check("vfa2 obj: numbers with nothing between them, and more text than fits, are refused (C and reference)",
+          got == {"good": [b"v " + b" ".join([exc] * 3) + b"\n"] * 2, "numbers that touch": [None] * 2, "more text than the file holds": [None] * 2}, str(got))
+    if sys.platform != "linux": skip("vfa2 obj: memory for a file of short lines that are all different", "measured on Linux only")
+    else:                                                 # every line is its own template
+        code = ("import itertools, _vulp as C\n"
+                "d = bytearray()\nfor t in itertools.islice(itertools.product(range(35, 105), repeat=3), 300000): d += b'%c%c%c\\n' % t\n"
+                "rss = lambda: next(int(l.split()[1]) * 1024 for l in open('/proc/self/status') if l.startswith('VmHWM'))\n"
+                "a = rss(); e = C.obj_encode(d); assert C.obj_decode(e, len(d)) == d; print(len(d), rss() - a)")
+        r = subprocess.run([sys.executable, "-c", code], cwd=HERE, capture_output=True, text=True); size, used = map(int, r.stdout.split()) if r.returncode == 0 else (1, 1 << 40)
+        check(f"vfa2 obj: short lines that are all different take at most 14 bytes of memory each, besides 6 MiB ({used / size:.1f} in all)", used <= 14 * size + (6 << 20), r.stderr[-300:])
+    # lines made to have one hash value in the encoder's table of templates (each pair of 3 letters leaves it the same)
+    p = b':P+FS9*Y7GJ(;hSh/B9mNpeo/^0Z1JP/Gc2pKIRuiw-MmOB^GR=K=c9)-qIP;u1GTm(R)d=Se;OgDd'
+    p = [(p[i:i + 3], p[i + 3:i + 6]) for i in range(0, len(p), 6)]; lines = [b"".join(x) for x in itertools.product(*p)]
+    check("vfa2 obj: a file made to slow down the encoder's search is left to the other coders", C.obj_encode(b"\n".join(lines)) is None and C.obj_encode(b"\n".join(lines[:2000])) is not None)
     # 3. the archive: who gets vulp-obj, every mode round-trips, same bytes for any thread count
     top = work / "obj_src"; shutil.rmtree(top, ignore_errors=True); d = top / "m"; d.mkdir(parents=True)
     big = obj_text(12, seed=5); mid = obj_text(4, seed=6, form="v//n"); assert len(big) > 60_000 and 4096 < len(mid) < 1 << 14
@@ -1883,6 +1934,13 @@ def t2_3mf(work, quick):
     check(f"vfa2 3mf: {len(zips)} kinds of 3MF file are unpacked and come back exactly, {len(not_ours)} others are left alone", not bad, str(bad[:5]))
     bomb = zip_of([("3D/a.model", 9, b"<a>" + bytes(9_000_000 if not quick else 2_000_000))]); s = V2._mf_split(bomb)
     check("vfa2 3mf: a ZIP that unpacks to far more than its size is not unpacked", s is None and len(bomb) < 20_000)
+    # one stream that no method makes, listed 200 times: looked at once
+    odd = flush(xml_text(4)); one = zip_of([("3D/a.model", lambda d: odd, xml_text(4))]); i = one.index(b"PK\1\2"); j = one.index(b"PK\5\6")
+    many = one[:i] + one[i:j] * 200 + b"PK\5\6" + struct.pack("<HHHHIIH", 0, 0, 200, 200, (j - i) * 200, i, 0); saved = V2._native; calls = []
+    class Count: deflate_find = staticmethod(lambda a, b: calls.append(len(a)) or C.deflate_find(a, b))
+    try: V2._native = Count; s = V2._mf_split(many)
+    finally: V2._native = saved
+    check("vfa2 3mf: a stream that the ZIP lists 200 times is tried once", s is None and len(calls) == 1, f"{len(calls)} times")
     # payloads that break a rule
     _, _, _, cp, pay, _ = V2._encode_3mf_chunk(good, V2.CODER_LZ, None, 5); count, nr, nt = V2.MF_HEAD.unpack_from(pay); H = V2.MF_HEAD.size; P = V2.MF_PART
     tab = [P.unpack_from(pay, H + i * P.size) for i in range(count)]; k = next(i for i, p in enumerate(tab) if p[0] & 0x80); rest = pay[H + count * P.size:]
