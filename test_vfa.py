@@ -2492,6 +2492,8 @@ def t2_ply(work, quick):
     a = V.build_argparser().parse_args(["c", "x.vfa", "y", "--format", "vfa2", "--ply", "on", "--threads", "8", "--max-ram-mib", "2400"])
     n1, n2 = (V._v2_workers(a, list(V.iter_tree([str(x)])), V2.CODER_LZ, 1 << 26) for x in (large, d / "a_ball.ply")); large.unlink()
     check("vfa2 ply: the memory budget covers the largest PLY file", n1 < n2 and (n1 == 1 or n1 * ((128 << 20) + V2.mesh_model_bytes(40 << 20, 0)) <= 2400 << 20), f"{n1}, {n2} workers")
+    with vx.open_container(str(work / "ply_dmg.vfa")) as c:
+        c.unlock(None); check("vfa2 ply: so does the one for unpacking", c._decode_unit_bytes(set()) >= V2.mesh_model_bytes(len(mid)) + 2 * len(mid))
     plain = work / "ply_app.vfa"; vfa("c", plain, "m/b_note.txt", "--format", "vfa2", cwd=top); vfa("a", plain, "m/d_big.PLY", "--ply", "on", cwd=top)
     by = coder_of(plain); check("vfa2 ply: 'vfa a --ply on' appends a PLY chunk to an ordinary archive", by["d_big.PLY"] == {S} and by["b_note.txt"] == {V2.CODER_LZ}, str(by))
     p = build2(work / "ply_ref.vfa", [("z/a.ply", mid)], coder=V2.CODER_LZ, filt=None, ply=True); saved = V2._native; V2._native = R

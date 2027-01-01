@@ -1414,12 +1414,13 @@ class Archive2(vx.Extractable):
     # -- chunk access --
     def _decode_unit_bytes(self, sel_files) -> int:
         """Memory one decoder worker holds: the decoded chunk and its payload (never larger than the chunk), plus
-        the vulp-cm, vulp-stl, vulp-obj or vulp-3mf model when the archive has such chunks."""
+        the vulp-cm, vulp-stl, vulp-obj, vulp-3mf or vulp-mesh model when the archive has such chunks."""
         cm = any(c[3] == CODER_CM for c in self.chunks)
         stl = max((stl_model_bytes(c[1]) for c in self.chunks if c[3] == CODER_STL), default=0)
         obj = max((obj_model_bytes(c[1]) for c in self.chunks if c[3] == CODER_OBJ), default=0)
         mf = max((mf_model_bytes(c[1]) for c in self.chunks if c[3] == CODER_3MF), default=0)
-        return max((2 * c[1] for c in self.chunks), default=0) + max(cm_model_bytes() if cm else 0, stl, obj, mf)
+        mesh = max((mesh_model_bytes(c[1]) for c in self.chunks if c[3] == CODER_MESH), default=0)
+        return max((2 * c[1] for c in self.chunks), default=0) + max(cm_model_bytes() if cm else 0, stl, obj, mf, mesh)
 
     def _decode_chunk(self, i: int) -> bytes:
         """Decode one chunk without touching the shared LRU cache."""
