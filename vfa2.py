@@ -35,6 +35,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
 import vfa_extract as vx
+import vfa2_recovery
 from vfa_extract import VFAError, ET_FILE, ET_DIR, ET_SYMLINK, ET_HARDLINK, ET_NAMES
 
 # vfa.py supplies its VLog instance when the CLI selects --format vfa2.  Keeping
@@ -102,14 +103,14 @@ class Codec:
     def __init__(self, cid, name, encode=None, decode=None):
         self.id, self.name, self.encode, self.decode = cid, name, encode, decode
 
-NATIVE_API = 7                               # vulp.h VULP_VERSION this code needs (2: vulp-lz, cdc; 3: optimal parser;
-                                             # 4: vulp-cm; 5: vulp-stl; 6: vulp-obj; 7: vulp-3mf)
+NATIVE_API = 8                               # vulp.h VULP_VERSION this code needs (2: vulp-lz, cdc; 3: optimal parser;
+                                             # 4: vulp-cm; 5: vulp-stl; 6: vulp-obj; 7: vulp-3mf; 8: recovery data)
 NATIVE_PROBLEM = ""                          # why the C extension is not used, if it is not
 try:
     import _vulp as _native                  # C codec core (build_vulp.py)
     if getattr(_native, "VERSION", 0) < NATIVE_API or not all(hasattr(_native, f) for f in ("lz_encode", "lz_decode", "cdc", "cm_encode", "cm_decode",
                                                                                            "stl_probe", "stl_encode", "stl_decode", "obj_encode", "obj_decode",
-                                                                                           "deflate", "deflate_find")):
+                                                                                           "deflate", "deflate_find", "rs_apply")):
         # a module built from older sources (e.g. left over from M3): never call into it half-way
         NATIVE_PROBLEM = (f"the _vulp extension at {getattr(_native, '__file__', '?')} is out of date (API "
                           f"{getattr(_native, 'VERSION', 0)}, need {NATIVE_API}); rebuild it with: python build_vulp.py")
@@ -1117,6 +1118,9 @@ class Archive2(vx.Extractable):
         if self.index_off + self.index_len != len(self.arc) or self.index_off < HEADER_SIZE:
             raise VFAError("Index position in the footer is inconsistent (corrupted archive).")
         self.manifest, self.stub_end = vx.find_manifest(self.buf, self.arc_start)
+        # recovery data stands before the archive, and before a manifest; None also if its last packet is damaged
+        self.recovery = vfa2_recovery.before(self.buf, self.stub_end, self.buf[fstart:fstart + FOOTER_SIZE])
+        if self.recovery is not None: self.stub_end -= self.recovery.size
         self._parse_header()
         _trace(f"Archive2._locate: index_offset={self.index_off} archive_bytes={len(self.arc)}")
 

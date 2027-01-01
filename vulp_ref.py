@@ -1715,3 +1715,31 @@ def deflate(data, method: int, size: int) -> bytes:
     z = _Deflate(bytes(data), method); out = z.miniz() if kind == 2 else z.zlib()
     if len(out) != size: _bad()
     return out
+
+# ---------------------------------------------------------------- recovery data (vulp_rs.c)
+
+def gf_mul(a: int, b: int) -> int:
+    """Product in GF(2^8) with polynomial 0x11d."""
+    r = 0
+    while b:
+        if b & 1: r ^= a
+        a <<= 1; b >>= 1
+        if a & 0x100: a ^= 0x11D
+    return r
+
+_GF_ROWS = {}                                # c -> the products of c with 0..255, for bytes.translate
+
+def rs_apply(matrix, rows: int, data, size: int) -> bytes:
+    """matrix (rows x cols bytes) times cols blocks of size bytes over GF(2^8)."""
+    cols = len(matrix) // rows if rows else 0
+    if not (1 <= rows <= 255 and 1 <= cols <= 255 and size >= 1 and len(matrix) == rows * cols and len(data) == cols * size):
+        raise ValueError("bad parameters")
+    blocks = [bytes(data[c * size:(c + 1) * size]) for c in range(cols)]; out = bytearray()
+    for r in range(rows):
+        acc = 0
+        for c in range(cols):
+            k = matrix[r * cols + c]
+            if k not in _GF_ROWS: _GF_ROWS[k] = bytes(gf_mul(k, x) for x in range(256))
+            acc ^= int.from_bytes(blocks[c].translate(_GF_ROWS[k]), "little")
+        out += acc.to_bytes(size, "little")
+    return bytes(out)
