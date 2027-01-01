@@ -10,9 +10,9 @@
  *                                 Then vulp-lz (levels 6 and 9), content-defined chunking and vulp-cm (the first
  *                                 CM_DIGEST bytes, table bits 16) are hashed into the same line, and vulp-stl on the
  *                                 same prefix read as an STL file, whatever it is (0 and 4 decimals),
- *                                 and vulp-obj on the same prefix.
+ *                                 vulp-obj on the same prefix, and vulp-mesh with a made-up layout of it.
  *   vulpcli fuzz FILE N SEED      encode FILE (tANS, vulp-lz, and vulp-cm on its first CM_FUZZ bytes), then decode N
- *                                 corrupted/truncated variants (every 16th one vulp-cm, every 8th vulp-stl, every 8th vulp-obj). Built with sanitizers,
+ *                                 corrupted/truncated variants (every 16th one vulp-cm, every 8th vulp-stl, every 8th vulp-obj, every 16th vulp-mesh). Built with sanitizers,
  *                                 the oracle is "no crash, no sanitizer report"; prints how many were refused.
  */
 #include "vulp.h"
@@ -31,10 +31,33 @@ static const struct { int id; uint8_t p[2]; size_t plen; } CONFIGS[] = {
 #define CM_BITS   16
 #define STL_FUZZ  8084      /* the 84-byte header and 160 triangles */
 #define OBJ_FUZZ  8192
+#define MESH_FUZZ 20000     /* enough for the mesh of mesh_layout */
 static const uint8_t ZIPS[] = {0x01, 0x03, 0x04, 0x06, 0x09, 0x11, 0x19, 0x22, 0x26, 0x2a};     /* vulp_deflate methods to digest */
 
 static size_t stl_prefix(size_t n) { return n >= 84 ? 84 : 0; }
 static size_t stl_count(size_t n) { return (n - stl_prefix(n)) / 50; }
+
+/* A vulp-mesh layout that fits any n bytes (test_vfa.py has the same one): with 15000 or more, a mesh of 28-byte vertices
+ * (position, normal, colour) whose triangles have one-byte vertex numbers and a pair of u16 per corner; then tables of
+ * f64, i64 and i8 numbers. Returns its size. */
+static size_t mesh_layout(size_t n, uint8_t *lay)
+{
+    uint32_t w[64], k = 0, off = 0, i;
+    if (n >= 15000) {
+        uint32_t nv = (uint32_t)(n / 2 / 28), nf = (uint32_t)(n / 4 / 15), f = nv * 28;
+        const uint32_t m[] = {1, 3, 1, 1, 1, 3, nv, 0, 28, 1, 2, 3, nv, 12, 28, 1, 4 | 3 << 8, 4, nv, 24, 28, 1,
+                              3, 3, nf, f, 12, 3 | 5 << 8 | 1 << 12, 2, nf * 3, f + 3, 15, 3};
+        memcpy(w, m, sizeof m); k = sizeof m / sizeof m[0]; off = f + nf * 15;
+    }
+    for (i = 0; i < 3; i++) {
+        uint32_t size = i < 2 ? 16 : 2, rows = (uint32_t)((n - off) / 3 / size), ty = i == 0 ? 1 : i == 1 ? 8 : 2;
+        const uint32_t m[] = {0, ty << 8, 2, rows, off, size, 1};
+        if (!rows) break;
+        memcpy(w + k, m, sizeof m); k += 7; off += rows * size;
+    }
+    for (i = 0; i < k * 4; i++) lay[i] = (uint8_t)(w[i / 4] >> (i % 4 * 8));
+    return k * 4;
+}
 
 static uint32_t crc(uint32_t c, const uint8_t *p, size_t n)    /* zlib CRC-32, bitwise: same as zlib.crc32 */
 {
@@ -152,6 +175,18 @@ static int digest(const char *path)
         }
         free(ob);
     }
+    if (!bad) {                     /* vulp-mesh; output that would not fit in m+4096 counts as empty */
+        size_t m = n < CM_DIGEST ? n : CM_DIGEST, mlen = 0, rlen = 0, cap = m + 4096, nlay;
+        uint8_t *ms = (uint8_t *)malloc(cap), *rest = (uint8_t *)malloc(m + 1), lay[256];
+        int rc;
+        nlay = mesh_layout(m, lay);
+        rc = ms && rest ? vulp_mesh_encode(in, m, lay, nlay, ms, cap, &mlen, rest, &rlen) : VULP_E_NOMEM;
+        if (rc == VULP_E_SPACE) mlen = rlen = 0;
+        else if (rc != VULP_OK || vulp_mesh_decode(ms, mlen, lay, nlay, rest, rlen, back, m) != VULP_OK || memcmp(back, in, m)) bad = 1;
+        h = crc(h, ms, mlen); h = crc(h, rest, rlen);
+        if (!bad) printf(" mesh=%lu", (unsigned long)mlen);
+        free(ms); free(rest);
+    }
     if (!bad) {                     /* the deflate replays of vulp-3mf */
         size_t m = n < CM_DIGEST ? n : CM_DIGEST, zlen, cap = m + m / 8 + 4096, k, sum = 0;
         uint8_t *z = (uint8_t *)malloc(cap);
@@ -177,8 +212,8 @@ static uint32_t rnd(void)                       /* xorshift64* */
 
 static int fuzz(const char *path, long iters, unsigned long seed)
 {
-    size_t n, len[5], i, ncm, nst, nob;
-    uint8_t *in = slurp(path, &n), *enc[5], *mut, *out;
+    size_t n, len[6], i, ncm, nst, nob, nms, nlay, nrest = 0;
+    uint8_t *in = slurp(path, &n), *enc[6], *mut, *out, lay[256], *rest;
     long it, refused = 0, same = 0, differ = 0;
     if (!in) { fprintf(stderr, "cannot read %s\n", path); return 1; }
     if (n > (1u << 20)) n = 1u << 20;
@@ -197,10 +232,13 @@ static int fuzz(const char *path, long iters, unsigned long seed)
     if (!enc[4]) return 1;
     if (vulp_obj_encode(in, nob, n && in[0] == '<', enc[4], nob * 2 + 4096, &len[4]) != VULP_OK)
         len[4] = 0;                            /* refused (it holds bytes 1 or 2): fuzz an empty payload */
+    nms = n < MESH_FUZZ ? n : MESH_FUZZ; nlay = mesh_layout(nms, lay);
+    enc[5] = (uint8_t *)malloc(nms * 2 + 4096); rest = (uint8_t *)malloc(nms + 1); len[5] = 0;
+    if (!enc[5] || !rest || vulp_mesh_encode(in, nms, lay, nlay, enc[5], nms * 2 + 4096, &len[5], rest, &nrest) != VULP_OK) return 1;
     rng_state = seed * 0x9E3779B97F4A7C15ULL + 1;
     for (it = 0; it < iters; it++) {
-        int k = (it & 15) == 15 ? 2 : (it & 7) == 6 ? 3 : (it & 7) == 5 ? 4 : (int)(it & 1);   /* tANS / vulp-lz alternately, and the others */
-        size_t ref_n = k == 2 ? ncm : k == 3 ? nst : k == 4 ? nob : n, elen = len[k], mlen = elen, j, flips, outn = ref_n;
+        int k = (it & 15) == 15 ? 2 : (it & 15) == 7 ? 5 : (it & 7) == 6 ? 3 : (it & 7) == 5 ? 4 : (int)(it & 1);   /* tANS / vulp-lz alternately, and the others */
+        size_t ref_n = k == 2 ? ncm : k == 3 ? nst : k == 4 ? nob : k == 5 ? nms : n, elen = len[k], mlen = elen, j, flips, outn = ref_n;
         uint32_t how = rnd() % 4;
         int rc;
         mut = (uint8_t *)malloc(elen + 1);
@@ -215,7 +253,12 @@ static int fuzz(const char *path, long iters, unsigned long seed)
                 if (how == 1) mut[i] ^= (uint8_t)(1u << (rnd() % 8)); else mut[i] = (uint8_t)rnd();
             }
         }
-        rc = k == 4 ? vulp_obj_decode(mut, mlen, out, outn)
+        if (k == 5) {                          /* half of these get a damaged layout instead */
+            uint8_t l2[256];
+            memcpy(l2, lay, sizeof l2);
+            if (nlay && rnd() % 2) { l2[rnd() % nlay] = (uint8_t)rnd(); memcpy(mut, enc[k], elen); mlen = elen; }
+            rc = vulp_mesh_decode(mut, mlen, l2, nlay, rest, nrest, out, outn);
+        } else rc = k == 4 ? vulp_obj_decode(mut, mlen, out, outn)
            : k == 3 ? vulp_stl_decode(mut, mlen, how == 3 ? (int)(rnd() % 6) : 0, stl_prefix(outn), stl_count(outn), out, outn)
            : k == 2 ? vulp_cm_decode(mut, mlen, CM_BITS, out, outn)
            : k ? vulp_lz_decode(mut, mlen, out, outn) : vulp_tans_decode(mut, mlen, out, outn);
@@ -229,8 +272,8 @@ static int fuzz(const char *path, long iters, unsigned long seed)
         free(mut);
     }
     /* "differ" is not a format failure by itself: VFA2 checks every decoded chunk against its CRC32 */
-    printf("fuzz %s: %ld cases (tANS + vulp-lz + vulp-cm + vulp-stl + vulp-obj), refused %ld, identical %ld, decoded-but-different %ld\n", path, iters, refused, same, differ);
-    free(in); free(enc[0]); free(enc[1]); free(enc[2]); free(enc[3]); free(enc[4]); free(out);
+    printf("fuzz %s: %ld cases (tANS + vulp-lz + vulp-cm + vulp-stl + vulp-obj + vulp-mesh), refused %ld, identical %ld, decoded-but-different %ld\n", path, iters, refused, same, differ);
+    free(in); free(enc[0]); free(enc[1]); free(enc[2]); free(enc[3]); free(enc[4]); free(enc[5]); free(rest); free(out);
     return 0;
 }
 

@@ -9,7 +9,7 @@ VFA correctness harness (VFA1 and VFA2). No pytest needed:
     python test_vfa.py --big            # also the >4 GiB single-file tests (needs ~13 GB free, slow)
     python test_vfa.py --fuzz 5000      # more fuzz cases per archive (default 600)
     python test_vfa.py --only fuzz,ra   # groups: roundtrip,sample,encrypt,append,ra,refuse,paths,fuzz,determinism,sfx,signed,
-                                        #         codec,native,lz,cm,stl,obj,3mf,dedup,big
+                                        #         codec,native,lz,cm,stl,obj,3mf,ply,dedup,big
 
 What "pass" means:
   roundtrip     every file comes back byte-identical (all methods x solid/non-solid, multi-block, edge-case files)
@@ -1170,7 +1170,7 @@ def t2_codec(work, corpus):
 
 # ---- native builds
 
-NATIVE_SRC = ["vulp/vulp.c", "vulp/vulp_lz.c", "vulp/vulp_cm.c", "vulp/vulp_stl.c", "vulp/vulp_obj.c", "vulp/vulp_zip.c", "vulp/vulpcli.c"]
+NATIVE_SRC = ["vulp/vulp.c", "vulp/vulp_lz.c", "vulp/vulp_cm.c", "vulp/vulp_stl.c", "vulp/vulp_obj.c", "vulp/vulp_zip.c", "vulp/vulp_mesh.c", "vulp/vulpcli.c"]
 FP_TYPES = re.compile(r"\b(float|double|_Float\d+|__fp16|_Complex|fenv_t)\b|#\s*include\s*<(math|fenv|tgmath|complex)\.h>|\b(fabs|sqrt|pow|exp|log|log2|floor|ceil|round)\s*\(")
 # x86 floating-point arithmetic/conversion (SSE/AVX scalar+packed, x87). Plain moves/bitwise (movaps, pxor) are integer-safe.
 FP_INSN = re.compile(r"\b(v?(add|sub|mul|div|sqrt|min|max|rcp|rsqrt|round|cmp|comi|ucomi|h?addsub|hadd|hsub|dp)(ss|sd|ps|pd)|"
@@ -1212,7 +1212,7 @@ def t2_native(work, corpus):
     srcs = [str(HERE / s) for s in NATIVE_SRC]
     # 1. source lint: no floating-point types or math in the codec (C) ...
     hits = []
-    for f in ["vulp/vulp.c", "vulp/vulp_lz.c", "vulp/vulp_cm.c", "vulp/vulp_stl.c", "vulp/vulp_obj.c", "vulp/vulp_zip.c", "vulp/vulp.h", "vulp/vulpcli.c", "vulp/vulpmodule.c"]:
+    for f in ["vulp/vulp.c", "vulp/vulp_lz.c", "vulp/vulp_cm.c", "vulp/vulp_stl.c", "vulp/vulp_obj.c", "vulp/vulp_zip.c", "vulp/vulp_mesh.c", "vulp/vulp.h", "vulp/vulpcli.c", "vulp/vulpmodule.c"]:
         for ln, line in enumerate(strip_c_comments((HERE / f).read_text()).splitlines(), 1):
             if FP_TYPES.search(line): hits.append(f"{f}:{ln}: {line.strip()}")
     check("native: no float/double/<math.h> in the C codec sources", not hits, str(hits[:5]))
@@ -1227,7 +1227,7 @@ def t2_native(work, corpus):
                                                 "_lz_encode", "_lz_decode", "_cm_encode", "_cm_decode", "cm_bits",
                                                 "_code_hints", "_segment", "_reference", "_resume", "_in_base", "_drop_replaced",
                                                 "_append", "add_file", "_chunk", "_mesh_part", "_add_stl", "_add_whole", "is_obj", "_obj_decode", "_encode_obj_chunk", "obj_model_bytes", "_mesh_wins",
-                                                "is_3mf", "mf_text_limit", "mf_model_bytes", "_mf_stream", "_mf_decode", "_mf_split", "_encode_3mf_chunk", "stl_triangles", "_stl_encode",
+                                                "is_3mf", "mf_text_limit", "mf_model_bytes", "is_ply", "mesh_model_bytes", "_mesh_decode", "_array", "_ply_layouts", "_encode_ply_chunk", "_mf_stream", "_mf_decode", "_mf_split", "_encode_3mf_chunk", "stl_triangles", "_stl_encode",
                                                 "_stl_decode", "_encode_stl_chunk", "stl_model_bytes"}}
     hits = []
     for fname, funcs in targets.items():
@@ -1258,7 +1258,7 @@ def t2_native(work, corpus):
     inputs = []; ind = work / "native_in"; ind.mkdir(parents=True, exist_ok=True)
     def add_input(data):
         dst = ind / f"in{len(inputs):03d}.bin"; dst.write_bytes(data); inputs.append(dst)
-    add_input(stl_file(stl_sphere(40))); add_input(obj_text(12)); add_input(xml_text(12))     # first, so the sanitizer runs below include real meshes
+    add_input(stl_file(stl_sphere(40))); add_input(obj_text(12)); add_input(xml_text(12)); add_input(ply_file(20, normals=True, colour=True))     # first, so the sanitizer runs below include real meshes
     for f in sorted(p for p in corpus.rglob("*") if p.is_file()):
         add_input(f.read_bytes()[:1 << 20])
     smp = HERE / "sample"
@@ -1303,9 +1303,10 @@ def t2_native(work, corpus):
                     st.append(C.stl_encode(m, places, pre, (len(m) - pre) // 50) or b""); h = zlib.crc32(st[-1], h)
                 ob = C.obj_encode(m) or b""; h = zlib.crc32(ob, h)      # and vulp-obj
                 xm = C.obj_encode(m, 1) or b""; h = zlib.crc32(xm, h); zn = 0
+                mm, mr = C.mesh_encode(m, mesh_layout(len(m))) or (b"", b""); h = zlib.crc32(mr, zlib.crc32(mm, h))
                 for how in (0x01, 0x03, 0x04, 0x06, 0x09, 0x11, 0x19, 0x22, 0x26, 0x2a):   # vulpcli ZIPS, written by the reference
                     zz = deflated(m, how) if len(m) < 20000 else c_deflated(C, m, how); zn += len(zz); h = zlib.crc32(zz, h)
-                lines.append(f"size={len(d)} tans={tl} lz={len(lz)} cdc={len(cuts)} cm={len(cm)} stl0={len(st[0])} stl4={len(st[1])} obj={len(ob)} xml={len(xm)} zip={zn} digest={h:08x}")
+                lines.append(f"size={len(d)} tans={tl} lz={len(lz)} cdc={len(cuts)} cm={len(cm)} stl0={len(st[0])} stl4={len(st[1])} obj={len(ob)} xml={len(xm)} mesh={len(mm)} zip={zn} digest={h:08x}")
             check("native: the _vulp extension (as bundled into the stubs) matches the standalone builds", "\n".join(lines) + "\n" == ref[1],
                   f"{lines[:2]} vs {ref[1].splitlines()[:2]}")
         except ImportError:
@@ -1314,7 +1315,7 @@ def t2_native(work, corpus):
     objs = []
     for label, mk in comps:
         if "O0" in label or "Od" in label: continue
-        for src in ("vulp/vulp.c", "vulp/vulp_lz.c", "vulp/vulp_cm.c", "vulp/vulp_stl.c", "vulp/vulp_obj.c", "vulp/vulp_zip.c"):
+        for src in ("vulp/vulp.c", "vulp/vulp_lz.c", "vulp/vulp_cm.c", "vulp/vulp_stl.c", "vulp/vulp_obj.c", "vulp/vulp_zip.c", "vulp/vulp_mesh.c"):
             obj = work / ("obj_" + re.sub(r"\W+", "_", label + "_" + src) + ".o")
             argv, env = mk([str(HERE / src)], obj)
             r = subprocess.run(argv, capture_output=True, text=True, env=env, cwd=work)
@@ -2307,6 +2308,197 @@ def t2_dedup(work, corpus):
 
 # ---------------------------------------------------------------- main
 
+# ================================================================ VFA2: vulp-mesh (binary PLY models)
+
+def mesh_layout(n):
+    """The layout that vulpcli.c's mesh_layout makes for any n bytes."""
+    w = []; off = 0
+    if n >= 15000:
+        nv = n // 2 // 28; nf = n // 4 // 15; f = nv * 28; off = f + nf * 15
+        w = [1, 3, 1, 1, 1, 3, nv, 0, 28, 1, 2, 3, nv, 12, 28, 1, 4 | 3 << 8, 4, nv, 24, 28, 1, 3, 3, nf, f, 12, 3 | 5 << 8 | 1 << 12, 2, nf * 3, f + 3, 15, 3]
+    for size, ty in ((16, 1), (16, 8), (2, 2)):
+        rows = (n - off) // 3 // size
+        if not rows: break
+        w += [0, ty << 8, 2, rows, off, size, 1]; off += rows * size
+    return struct.pack(f"<{len(w)}I", *w)
+
+def ply_file(n, big=False, real="float", normals=False, uv=False, colour=False, quads="tri", split=False, wedge=False, faces=True, index="int", count="uchar", extra=False, seed=1, tail=b"", eol="\n"):
+    """A PLY model made here: a bumpy sphere of n x 2n cells. quads: tri, quad, or mix (both kinds of face)."""
+    import math
+    rnd = random.Random(seed); e = ">" if big else "<"; T = {"float": "f", "double": "d", "int": "i", "uint": "I", "ushort": "H", "uchar": "B", "short": "h"}
+    V = []; F = []; m = 2 * n; cols = m + 1 if split else m
+    for i in range(n + 1):
+        for j in range(cols):
+            a = math.pi * i / n; b = 2 * math.pi * (j % m) / m; r = 1 + .1 * math.sin(3 * a) * math.cos(2 * b)
+            d = (math.sin(a) * math.cos(b), math.sin(a) * math.sin(b), math.cos(a)); row = struct.pack(e + "3" + T[real], *(r * x for x in d))
+            if normals: row += struct.pack(e + "3f", *d)
+            if uv: row += struct.pack(e + "2f", j / m, i / n)
+            if colour: row += bytes((i * 255 // n, j * 255 // cols, rnd.randrange(4), 255))
+            if extra: row += struct.pack(e + "hf", i * j % 77, r)
+            V.append(row)
+    for i in range(n):
+        for j in range(m):
+            a, b = i * cols + j, i * cols + (j + 1) % cols; q = (a, b, b + cols, a + cols)
+            if quads == "quad" or (quads == "mix" and (i + j) % 3): F.append(q)
+            else: F += [(q[0], q[1], q[2]), (q[0], q[2], q[3])]
+    H = ["ply", f"format binary_{'big' if big else 'little'}_endian 1.0", "comment made by test_vfa.py", f"element vertex {len(V)}", *(f"property {real} {x}" for x in "xyz")]
+    if normals: H += [f"property float {x}" for x in ("nx", "ny", "nz")]
+    if uv: H += ["property float u", "property float v"]
+    if colour: H += [f"property uchar {x}" for x in ("red", "green", "blue", "alpha")]
+    if extra: H += ["property short label", "property float quality"]
+    out = b"".join(V)
+    if faces:
+        H.append(f"element face {len(F)}")
+        if extra: H.append("property uchar flag")
+        H.append(f"property list {count} {index} vertex_indices")
+        if wedge: H.append("property list uchar float texcoord")
+        for k, f in enumerate(F):
+            if extra: out += bytes((k & 3,))
+            out += struct.pack(e + T[count], len(f)) + struct.pack(f"{e}{len(f)}{T[index]}", *f)
+            if wedge: out += bytes((2 * len(f),)) + struct.pack(f"{e}{2 * len(f)}f", *(x for v in f for x in (v % cols / m, v // cols / n)))
+    return eol.join(H + ["end_header", ""]).encode() + out + tail
+
+def t2_ply(work, quick):
+    import vfa2 as V2, vulp_ref as R
+    try: import _vulp as C
+    except ImportError:
+        check("vfa2 ply: the _vulp C extension is built", False, "not importable"); return
+    rnd = random.Random(77); n = 5 if quick else 9
+    # 1. kinds of PLY file, in C and in the reference; what the layout leaves out is small
+    cases = {"triangles": {}, "big-endian": dict(big=True, normals=True), "doubles": dict(real="double", normals=True), "everything": dict(normals=True, uv=True, colour=True, extra=True),
+             "quads": dict(quads="quad", normals=True), "triangles and quads": dict(quads="mix", normals=True, extra=True), "mixed, big-endian, int counts": dict(quads="mix", big=True, count="int"),
+             "split vertices": dict(split=True, normals=True, uv=True), "texture per corner": dict(wedge=True), "texture per corner, quads, big-endian": dict(wedge=True, quads="quad", big=True),
+             "points": dict(faces=False, normals=True, colour=True), "u16 numbers": dict(index="ushort", uv=True), "u32 numbers": dict(index="uint"), "CRLF": dict(eol="\r\n"), "bytes at the end": dict(tail=b"extra bytes")}
+    files = {k: ply_file(n, **v) for k, v in cases.items()}; bad = []
+    small = files["everything"]
+    for nm, d in files.items():
+        layouts = list(V2._ply_layouts(d)); made = C.mesh_encode(d, layouts[0])
+        if made is None: bad.append(f"{nm}: refused"); continue
+        if len(made[1]) > 400 + 12 * 4 * n * n * (nm != "triangles"): bad.append(f"{nm}: {len(made[1])} bytes left over")
+        for impl in (C, R):
+            try:
+                if impl.mesh_decode(made[0], layouts[0], made[1], len(d)) != d: bad.append(f"{nm}: {impl.__name__}")
+            except ValueError as ex: bad.append(f"{nm}: {impl.__name__}: {ex}")
+    check(f"vfa2 ply: C and the reference decode {len(files)} kinds of PLY file exactly", not bad, str(bad[:5]))
+    # 2. layouts on any bytes: odd floats, every number type, cubes of equal points, shared edges
+    F = lambda *x: struct.pack(f"<{len(x)}f", *x)
+    odd = b"".join(struct.pack("<I", rnd.choice((0, 1 << 31, 1, 0x7f800000, 0xff800001, 0x7fffffff, 0x3f800000, 0x00800000, rnd.getrandbits(32)))) for _ in range(1200))
+    odd64 = b"".join(struct.pack("<Q", rnd.choice((0, 1 << 63, 1, 0x7ff0000000000000, 0xfff8000000000001, 0x3ff0000000000000, 0x3690000000000000, rnd.getrandbits(64)))) for _ in range(600))
+    exact = struct.pack("<600d", *(struct.unpack("<f", struct.pack("<f", rnd.uniform(-9, 9) * (i % 7 > 0)))[0] for i in range(600)))
+    ints = rnd.randbytes(3000); steps = b"".join(struct.pack("<q", (i * 1_000_000_007 if i % 50 else -(1 << 62))) for i in range(300))
+    def tab(ty, nc, size, n, big=0, role=0): return struct.pack("<7I", 0, role | ty << 8 | big << 12, nc, n, 0, nc * size, 1)
+    fan = b"".join(F(rnd.choice((0, 1, -0.0)), rnd.choice((0, 1)), rnd.choice((0, 1, 2))) for _ in range(300)); tri = bytes(rnd.randrange(40) if i % 9 else 7 for i in range(900))
+    mesh = struct.pack("<15I", 1, 1, 0, 1, 1, 3, 300, 0, 12, 1, 3, 3, 300, 3600, 0)
+    raws = [(odd, tab(0, 3, 4, 400)), (odd, tab(0, 1, 4, 1200, 1)), (odd, tab(0, 3, 4, 400, 0, 2)), (odd64, tab(1, 2, 8, 300)), (odd64, tab(1, 1, 8, 600, 1)), (exact, tab(1, 3, 8, 200)), (steps, tab(8, 1, 8, 300)),
+            (fan + tri, mesh), *((ints, tab(ty, nc, s, 3000 // s // nc, big)) for ty, s in ((2, 1), (3, 1), (4, 2), (5, 2), (6, 4), (7, 4), (8, 8)) for nc, big in ((1, 0), (4, 1))), *((ints[:k], mesh_layout(k)) for k in (0, 1, 7, 100))]
+    raws.append((bytes(15000 - len(small)) + small if len(small) < 15000 else small[:20000], None)); raws[-1] = (raws[-1][0], mesh_layout(len(raws[-1][0]))); bad = []
+    for k, (d, lay) in enumerate(raws):
+        made = C.mesh_encode(d, lay)
+        if made is None: bad.append((k, "refused")); continue
+        for impl in (C, R):
+            try:
+                if impl.mesh_decode(made[0], lay, made[1], len(d)) != d: bad.append((k, impl.__name__))
+            except ValueError as ex: bad.append((k, impl.__name__, str(ex)))
+    check(f"vfa2 ply: {len(raws)} layouts over odd floats, all number types and random bytes come back exactly (C and reference)", not bad, str(bad[:5]))
+    big = ply_file(24 if quick else 40, normals=True); lay = next(V2._ply_layouts(big)); e, rest = C.mesh_encode(big, lay); lz = len(C.lz_encode(big, 9))
+    check(f"vfa2 ply: less than two thirds of vulp-lz -9 on a {len(big):,}-byte mesh ({len(e) + len(rest) + len(lay):,} B vs {lz:,} B)", (len(e) + len(rest) + len(lay)) * 3 < lz * 2 and C.mesh_decode(e, lay, rest, len(big)) == big)
+    # 3. wrong layouts and damaged payloads: both decoders accept and refuse the same ones, with the same bytes
+    lay = next(V2._ply_layouts(small)); e, rest = C.mesh_encode(small, lay); strict = []
+    w = list(struct.unpack(f"<{len(lay) // 4}I", lay))
+    def with_(i, v): x = list(w); x[i] = v; return struct.pack(f"<{len(x)}I", *x)
+    for a, what in (((e[:-1], lay, rest, len(small)), "truncated"), ((e + b"\0", lay, rest, len(small)), "padded"), ((e, lay, rest, len(small) - 1), "size - 1"), ((e, lay, rest + b"\0", len(small)), "long rest"),
+                    ((e, lay, rest[:-1], len(small)), "short rest"), ((b"", b"", b"", 0), "empty"), ((e, lay[:-1], rest, len(small)), "cut layout"), ((e, lay + lay[-28:], rest, len(small)), "an array twice"),
+                    ((e, with_(0, 2), rest, len(small)), "unknown group"), ((e, with_(4, 9), rest, len(small)), "unknown role"), ((e, with_(5, 0), rest, len(small)), "no numbers per row"),
+                    ((e, with_(6, 0xffffffff), rest, len(small)), "2^32 - 1 rows"), ((e, with_(8, 1), rest, len(small)), "rows that overlap"), ((e, with_(7, len(small)), rest, len(small)), "an array outside"),
+                    ((e, lay, rest, (1 << 28) + 1), "2^28 + 1 bytes")):
+        for impl in (C, R):
+            try: impl.mesh_decode(*a); strict.append(f"{impl.__name__} accepted {what}")
+            except ValueError: pass
+    check("vfa2 ply: payloads, layouts and rests that do not fit are refused (C and reference)", not strict, str(strict))
+    crash = []; disagree = []; stats = {"refused": 0, "identical": 0, "different": 0}; tiny = []
+    for kw in (dict(normals=True, colour=True), dict(quads="mix", uv=True), dict(wedge=True), dict(split=True, real="double", normals=True)):
+        d = ply_file(3, **kw); l = next(V2._ply_layouts(d)); tiny.append((d, l, *C.mesh_encode(d, l)))
+    for it in range(150 if quick else 900):
+        d, l, e, rest = tiny[it % len(tiny)]; res = []
+        if it % 3: m, how = mutate(e, rnd)
+        else: k = rnd.randrange(len(l)); m = e; l = l[:k] + bytes((rnd.randrange(256) if it % 2 else rnd.randrange(8),)) + l[k + 1:]; how = f"layout byte {k}"
+        for impl in (C, R):
+            try: out = impl.mesh_decode(m, l, rest, len(d)); res.append(out); stats["identical" if out == d else "different"] += 1
+            except ValueError: res.append(None); stats["refused"] += 1
+            except Exception as ex: crash.append((impl.__name__, how, repr(ex))); res.append(None)
+        if res[0] != res[1]: disagree.append((it, how))
+    check(f"vfa2 ply: corrupted payloads and layouts never crash either decoder {stats}", not crash, str(crash[:3]))
+    check("vfa2 ply: C and reference decoders agree on corrupted payloads and layouts (accept/refuse and bytes)", not disagree, str(disagree[:5]))
+    # 4. the archive: who gets vulp-mesh, every mode round-trips, same bytes for any thread count
+    top = work / "ply_src"; shutil.rmtree(top, ignore_errors=True); d = top / "m"; d.mkdir(parents=True)
+    big = ply_file(16, normals=True, seed=5); mid = ply_file(7, uv=True, seed=6); assert len(big) > 20_000 and 4096 < len(mid) < 1 << 14
+    wrong = mid.replace(b"vertex_indices\nend", b"vertex_indices\nend", 1); at = wrong.index(b"end_header\n") + 11 + 20 * 8 * 14 + 1; wrong = wrong[:at] + b"\xff" * 4 + wrong[at + 4:]
+    files = {"a_ball.ply": big, "b_note.txt": b"not a mesh\n" * 900, "c_copy.ply": big, "d_big.PLY": ply_file(18, big=True, colour=True, quads="mix"), "e_mid.ply": mid, "f_text.ply": b"ply\nformat ascii 1.0\nelement vertex 900\nproperty float x\nend_header\n" + b"0.5\n" * 1200,
+             "g_index.ply": wrong, "h_cut.ply": ply_file(17, normals=True, uv=True)[:-5000], "i_tiny.ply": ply_file(3), "j_head.ply": b"ply\nformat binary_little_endian 1.0\nelement vertex 99999999999\nproperty float x\nproperty list uchar\nend_header\n" + bytes(9000), "k_empty.ply": b"", "l_mesh.bin": ply_file(7, uv=True, extra=True)}
+    for nm, b in files.items(): (d / nm).write_bytes(b)
+    def coder_of(arc):
+        with vx.open_container(str(arc)) as c:
+            c.unlock(None); return {e["path"].split("/")[-1]: {c.chunks[x[0]][3] for x in e["extents"]} for e in c.entries}
+    S = V2.CODER_MESH; want = {"a_ball.ply", "c_copy.ply", "d_big.PLY", "e_mid.ply", "g_index.ply"}
+    for label, flags, names in (("--method cm", ["--method", "cm"], want), ("--ply on", ["--ply", "on"], want), ("--ply on --solid", ["--ply", "on", "--solid"], want - {"e_mid.ply", "g_index.ply"}),
+                                ("--ply on, 16 KiB chunks", ["--ply", "on", "--chunk-exp", "14"], {"e_mid.ply", "g_index.ply"}), ("--ply on --no-dedup", ["--ply", "on", "--no-dedup"], want),
+                                ("default", [], set()), ("--method cm --ply off", ["--method", "cm", "--ply", "off"], set())):
+        arc = work / "ply.vfa"; r = vfa("c", arc, "m", "--format", "vfa2", "--threads", "1", *flags, cwd=top)
+        if not check(f"vfa2 ply: 'vfa c {label}' creates an archive", r.returncode == 0, r.stderr[-300:]): continue
+        by = coder_of(arc)
+        check(f"vfa2 ply: {label}: vulp-mesh is used for {len(names)} of the files", {k for k, v in by.items() if S in v} == names, str(by))
+        ok, why = extract_cmp(arc, d, work); check(f"vfa2 ply: {label}: 'vfa t' passes, extracts byte-identically", ok and vfa("t", arc).returncode == 0, why)
+        if names:
+            arc2 = work / "ply2.vfa"; vfa("c", arc2, "m", "--format", "vfa2", "--threads", "4", *flags, cwd=top)
+            check(f"vfa2 ply: {label}: 4 threads write the same bytes", arc.read_bytes() == arc2.read_bytes())
+    p = build2(work / "ply_enc.vfa", [("z/a.ply", big)], coder=V2.CODER_LZ, filt=None, ply=True, password=b"pw", kdf=(1, 8192, 1))
+    with vx.open_container(str(p)) as c:
+        c.unlock("pw"); check("vfa2 ply: encrypted archive", [x[3] for x in c.chunks] == [S] and b"".join(bytes(x) for x in c.iter_entry(next(e for e in c.entries if e["size"]))) == big)
+    # damaged archives with vulp-mesh chunks: refused with a VFAError, or the damage did not matter; the same for payloads
+    src3 = {"z/a.ply": mid, "z/b.txt": b"hello " * 300}; res = {"refused": 0, "identical": 0}; bad = []
+    p = build2(work / "ply_dmg.vfa", list(src3.items()), coder=V2.CODER_LZ, filt=None, ply=True); arc_b = p.read_bytes(); q = work / "ply_dmg2.vfa"
+    for k in range(200 if quick else 1000):
+        m, how = mutate(arc_b, rnd); q.write_bytes(m)
+        try:
+            with vx.open_container(str(q)) as c:
+                c.unlock(None); same = all(b"".join(bytes(x) for x in c.iter_entry(e)) == src3[e["path"]] for e in c.entries if e["entry_type"] == vx.ET_FILE)
+            res["identical"] += same
+            if not same: bad.append((how, "wrong output"))
+        except vx.VFAError: res["refused"] += 1
+        except Exception as ex: bad.append((how, repr(ex)))
+    cp, pay = V2._encode_ply_chunk(mid, V2.CODER_LZ, None, 5)[3:5]
+    for k in range(200 if quick else 1000):
+        m, how = mutate(pay, rnd) if k % 2 else (pay[:k % 40] + bytes((rnd.randrange(256),)) + pay[k % 40 + 1:], "head")
+        try: V2._mesh_decode(cp, m, len(mid))
+        except vx.VFAError: res["refused"] += 1
+        except Exception as ex: bad.append((how, repr(ex)))
+    check(f"vfa2 ply: damaged archives and payloads are refused cleanly, never wrong {res}", not bad and res["refused"], str(bad[:4]))
+    # the worker count allows for a large PLY file; appending, the pure-Python fallback, and refusals by name
+    import vfa as V
+    large = work / "ply_large.ply"
+    with open(large, "wb") as fh: fh.write(mid[:300]); fh.truncate(40 << 20)
+    a = V.build_argparser().parse_args(["c", "x.vfa", "y", "--format", "vfa2", "--ply", "on", "--threads", "8", "--max-ram-mib", "2400"])
+    n1, n2 = (V._v2_workers(a, list(V.iter_tree([str(x)])), V2.CODER_LZ, 1 << 26) for x in (large, d / "a_ball.ply")); large.unlink()
+    check("vfa2 ply: the memory budget covers the largest PLY file", n1 < n2 and (n1 == 1 or n1 * ((128 << 20) + V2.mesh_model_bytes(40 << 20, 0)) <= 2400 << 20), f"{n1}, {n2} workers")
+    plain = work / "ply_app.vfa"; vfa("c", plain, "m/b_note.txt", "--format", "vfa2", cwd=top); vfa("a", plain, "m/d_big.PLY", "--ply", "on", cwd=top)
+    by = coder_of(plain); check("vfa2 ply: 'vfa a --ply on' appends a PLY chunk to an ordinary archive", by["d_big.PLY"] == {S} and by["b_note.txt"] == {V2.CODER_LZ}, str(by))
+    p = build2(work / "ply_ref.vfa", [("z/a.ply", mid)], coder=V2.CODER_LZ, filt=None, ply=True); saved = V2._native; V2._native = R
+    try:
+        out = work / "ply_ref_out"; shutil.rmtree(out, ignore_errors=True); open_extract(p, out)
+        check("vfa2 ply: the pure-Python reference extracts a C-encoded archive", (out / "z/a.ply").read_bytes() == mid)
+    finally: V2._native = saved
+    saved = V2.CODERS.pop(S)
+    try:
+        try: open_extract(p, work / "ply_old_out"); check("vfa2 refuse: a reader without vulp-mesh names the coder", False, "accepted")
+        except vx.VFAError as ex: check("vfa2 refuse: a reader without vulp-mesh names the coder", "coder id 7" in str(ex), str(ex))
+    finally: V2.CODERS[S] = saved
+    for params, what in ((b"", "0 bytes"), (b"\x02", "model 2"), (b"\x01\0", "2 bytes")):
+        try: V2._mesh_decode(params, pay, len(mid)); check(f"vfa2 ply: params {what} refused", False, "accepted")
+        except vx.VFAError as ex: check(f"vfa2 ply: params {what} refused with a reason ({str(ex)[:60]})", "parameters" in str(ex) or "model" in str(ex), str(ex))
+    for argv, why in ((["--format", "vfa2", "--method", "tans", "--ply", "on"], "--ply on needs"), (["--format", "vfa1", "--ply", "on"], "--format vfa2 only")):
+        r = vfa("c", work / "ply_no.vfa", "m/b_note.txt", *argv, cwd=top, expect=None)
+        check(f"vfa2 ply: '{' '.join(argv)}' is refused", r.returncode != 0 and why in r.stderr + r.stdout, r.stderr[-200:])
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--format", choices=["vfa1", "vfa2", "all"], default="all")
@@ -2314,7 +2506,7 @@ def main():
     ap.add_argument("--fuzz", type=int, default=None); ap.add_argument("--only"); ap.add_argument("--keep", action="store_true")
     a = ap.parse_args()
     groups = set(a.only.split(",")) if a.only else {"roundtrip", "sample", "encrypt", "append", "ra", "refuse", "paths",
-                                                     "fuzz", "determinism", "sfx", "signed", "codec", "native", "lz", "cm", "stl", "obj", "3mf", "dedup"}
+                                                     "fuzz", "determinism", "sfx", "signed", "codec", "native", "lz", "cm", "stl", "obj", "3mf", "ply", "dedup"}
     if a.big: groups.add("big")
     n = a.fuzz if a.fuzz is not None else (150 if a.quick else 600)
     work = pathlib.Path(tempfile.mkdtemp(prefix="vfa-test-"))
@@ -2334,7 +2526,7 @@ def main():
                  ("signed", lambda c: t_signed(work, c, "vfa2")), ("codec", lambda c: t2_codec(work, c)),
                  ("native", lambda c: t2_native(work, c)), ("lz", lambda c: t2_lz(work, c)),
                  ("cm", lambda c: t2_cm(work, c, a.quick)),
-                 ("stl", lambda c: t2_stl(work, a.quick)), ("obj", lambda c: t2_obj(work, a.quick)), ("3mf", lambda c: t2_3mf(work, a.quick)),
+                 ("stl", lambda c: t2_stl(work, a.quick)), ("obj", lambda c: t2_obj(work, a.quick)), ("3mf", lambda c: t2_3mf(work, a.quick)), ("ply", lambda c: t2_ply(work, a.quick)),
                  ("dedup", lambda c: t2_dedup(work, c)), ("fuzz", lambda c: t2_fuzz(work, n, a.quick)),
                  ("big", lambda c: t_big(work, "vfa2"))],
     }

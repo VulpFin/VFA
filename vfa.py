@@ -1427,7 +1427,7 @@ def build_argparser():
                                "without vulp-3mf cannot unpack them. auto (default): only with --method cm")
         sp.add_argument("--ply", choices=["auto", "on", "off"], default="auto",
                           help="VFA2: compress binary PLY models (.ply, up to 64 MiB or the chunk size) with vulp-mesh, less than half the "
-                               "size of vulp-lz for meshes (point clouds gain less), unpacking at about 7 MB/s; VFA versions without vulp-mesh "
+                               "size of vulp-lz for meshes (point clouds gain less), unpacking at about 6 MB/s; VFA versions without vulp-mesh "
                                "cannot unpack them. auto (default): only with --method cm")
         sp.add_argument("--chunk-exp", type=int, default=26, dest="chunk_exp",
                           help="VFA2: chunk size as power of two (default 2^26 = 64 MiB, max 2^30)")
