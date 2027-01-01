@@ -1418,6 +1418,391 @@ def obj_decode(payload, n: int) -> bytes:
     if len(p) < _OBJ_HEAD + 4: _bad()
     return _OBJ(p, n).run()
 
+# ---- vulp-mesh (vulp_mesh.c)
+_M64 = (1 << 64) - 1; _MESH_SIZE = (4, 8, 1, 1, 2, 2, 4, 4, 8); _MESH_SIGNED = (2, 4, 6, 8)
+_M_SGN, _M_TOP, _M_LOW, _M_ROLE, _M_PICK, _M_FACE = 4096, 4160, 4164, 4228, 5428, 5572
+
+def _clamp64(v): return ((v + (1 << 63)) & _M64) - (1 << 63)          # wrap to a signed 64-bit number
+
+class _MeshArray:
+    def __init__(self, z, rows):
+        w, self.nc, self.n, self.off, self.step, self.per = z.words(6)
+        self.role = w & 255; self.ty = w >> 8 & 15; self.end = "big" if w >> 12 & 1 else "little"
+        if (w >> 13 or self.role > 4 or self.ty > 8 or not 1 <= self.nc <= 64 or not 1 <= self.n <= z.n or not self.per or (rows and self.n != rows)
+                or (self.role == 2 and (self.nc != 3 or self.ty > 5)) or (self.role == 1 and (self.nc != 3 or self.ty > 1))): _bad()
+        self.s = _MESH_SIZE[self.ty]; self.size = self.nc * self.s; self.mb = (23, 52)[self.ty] if self.ty < 2 else 0; self.f32 = 0
+        runs = (self.n - 1) // self.per + 1
+        if self.per > z.n // self.size or (runs - 1) * self.step > z.n: _bad()
+        for i in range(runs): z.claim(self.off + i * self.step, (self.per if i + 1 < runs else self.n - i * self.per) * self.size)
+        self.eq = [0] * 8; self.kh = self.rh = self.pc = 0; self.pv = [0, 0]; self.ps = [0, 0, 0]; self.score = [0] * 4
+        self.er = [None] * 8; self.le = [None] * 8; self.nz = [0] * 8; self.im = z.im
+        self.fmask = (1 << max(4, min(16, self.n.bit_length()))) - 1; self.fol = {}
+
+    def at(self, r): return self.off + r // self.per * self.step + r % self.per * self.size
+
+    def load(self, p):
+        v = int.from_bytes(self.im[p:p + self.s], self.end)
+        if self.ty == 1 and self.f32:
+            e = (v >> 52 & 2047) - 896; s = v >> 63 << 31
+            v = s if not v << 1 & _M64 else s | (e << 23 & _M32) | v >> 29 & 0x7fffff
+        if self.mb: m = (1 << (63 if self.mb == 52 else 31)) - 1; return -(v & m) if v > m else v
+        return v - (1 << 8 * self.s) if self.ty in _MESH_SIGNED and v >> (8 * self.s - 1) else v
+
+    def store(self, p, x, neg0):
+        if self.mb:
+            v = abs(x) | (x < 0 or neg0) << (63 if self.mb == 52 else 31)
+            if self.f32: s = v >> 31 << 63; v = s | ((v >> 23 & 255) + 896) << 52 | (v & 0x7fffff) << 29 if v & 0x7f800000 else s
+        else: v = x & ((1 << 8 * self.s) - 1)
+        self.im[p:p + self.s] = v.to_bytes(self.s, self.end)
+
+    def row(self, r): p = self.at(r); return [self.load(p + i * self.s) for i in range(self.nc)]
+    def raw(self, r): p = self.at(r); return self.im[p:p + self.size]
+    def expo(self, x): return max(1, abs(x) >> self.mb) if self.mb else 1
+
+    def fix(self, x, E):
+        if not self.mb: return x
+        m = abs(x); e = m >> self.mb; f = m & ((1 << self.mb) - 1)
+        if e: f |= 1 << self.mb
+        else: e = 1
+        sh = 59 - self.mb - (E - e); f = f << sh if sh >= 0 else 0 if sh < -62 else f >> -sh
+        return -f if x < 0 else f
+
+    def unfix(self, v, E):
+        if not self.mb: return v
+        m = abs(v); bl = m.bit_length(); sh = bl - self.mb - 1; e = E + bl - 60
+        if not m: return 0
+        if e < 1: sh += 1 - e; e = 1
+        if sh > 62: return 0
+        m = (m + (1 << (sh - 1))) >> sh if sh > 0 else m << -sh
+        m = min(m + (e - 1 << self.mb), 0x7fefffffffffffff if self.mb == 52 else 0x7f7fffff)
+        return -m if v < 0 else m
+
+    def scale(self): return {2: 127, 3: 255, 4: 32767}.get(self.ty, 65535)
+    def to30(self, x):
+        E = (1023 if self.mb == 52 else 127) + 29
+        if not self.mb: return _quot(0 if abs(x) > 65535 else x * _OBJ_ONE, self.scale())
+        if self.expo(x) > E - 26: return -(1 << 34) if x < 0 else 1 << 34
+        return self.fix(x, E)
+    def from30(self, v): return self.unfix(v, (1023 if self.mb == 52 else 127) + 29) if self.mb else (v * self.scale() + (1 << 29)) >> 30
+
+    def step_(self, p): return self.expo(p) + 60 - self.mb if self.mb else 1
+    def off_by(self, x, p):
+        if x == p: return self.step_(p) - 12
+        if not self.mb: return abs(_clamp64(x - p)).bit_length()
+        E = max(self.expo(x), self.expo(p)); return abs(self.fix(x, E) - self.fix(p, E)).bit_length() + E
+    def level(self, l, p): return 0 if l is None else max(0, min(70, l - self.step_(p) + 12))
+
+    def guess(self, x, y, w, kind):
+        if kind == 2: return x
+        E = max(map(self.expo, (x, y, w)))
+        if not self.mb:
+            if max(abs(x), abs(y), abs(w)) >> 60: return x
+        else: x, y, w = (self.fix(k, E) for k in (x, y, w))
+        return self.unfix((x + y) >> 1 if kind == 0 else x + y - w if kind == 3 else x + y - w - ((x + y - 2 * w) >> 3), E)
+
+class _MESH(_OBJ):
+    def __init__(self, p, layout, rest, n):
+        global _CM_TABLES
+        if _CM_TABLES is None: _CM_TABLES = _cm_tables()
+        if len(p) < 4: _bad()
+        self.p = p; self.n = n; self.lay = layout; self.lp = 0; self.im = bytearray(n); self.used = bytearray(n); self.rest = rest
+        tb = max(14, min(22, (n // 24).bit_length() + 2)); self.sh = 32 - tb; self.pbits = tb - 2
+        self.t = {}; self.seen = {}; self.w = {}; self.cx = [0] * 6; self.lastnb = 0
+        self.st, self.dt = _CM_TABLES
+        self.x1 = 0; self.x2 = _M32; self.x = int.from_bytes(p[:4], "big"); self.ip = 4
+
+    def words(self, n):
+        if len(self.lay) - self.lp < 4 * n: _bad()
+        self.lp += 4 * n; return struct.unpack_from(f"<{n}I", self.lay, self.lp - 4 * n)
+
+    def claim(self, p, n):
+        if p + n > self.n or 1 in self.used[p:p + n]: _bad()
+        self.used[p:p + n] = b"\1" * n
+
+    def num(self, id, a, b, c):
+        hm = _hm; cx = self.cx; node = 1
+        for _ in range(6):
+            k = hm(id, node); cx[0] = k; cx[1] = hm(k, a + 1); cx[2] = hm(k, b + 0x1000); cx[3] = hm(k, c + 0x2000)
+            cx[4] = hm(hm(k, a), b); cx[5] = hm(cx[4], c)
+            node = node * 2 + self.bit(6, id * 64 + node)
+        self.lastnb = nb = node & 63
+        if not nb: return 0
+        k = hm(id, 0x5000); cx[0] = k; cx[1] = hm(k, nb); cx[2] = hm(k, a + 1); cx[3] = hm(k, c + 0x2000)
+        neg = self.bit(4, _M_SGN + id); r = 1; h = hm(id, 0x6000 + nb)
+        for i in range(nb - 2, -1, -1):
+            t = nb - 2 - i; cx[0] = k = hm(h, i)
+            if t < 4:
+                cx[1] = hm(k, r & _M32); cx[2] = hm(cx[1], neg); cx[3] = hm(cx[1], a)
+                r = r * 2 + self.bit(4, _M_TOP + t)
+            else: r = r * 2 + self.bit(1, _M_LOW + i)
+        return -r if neg else r
+
+    # ---- values
+    def value(self, a, pos, i, alt, p, kind):
+        S = _M_ROLE + a.role * 150; hm = _hm; cx = self.cx; i2 = min(i, 3); ih = i & 7; x = None
+        salt = a.role * 0x1357 + a.ty * 5 + a.f32 * 77
+        for k in range(len(alt)):
+            if alt[k] in alt[:k]: continue
+            h = hm(hm(7 + salt, k), kind)
+            cx[0] = hm(h, i); cx[1] = hm(h, a.eq[ih] & 0xff); cx[2] = hm(cx[0], a.pc); cx[3] = hm(hm(h, a.eq[ih] & 15), a.pc)
+            if self.bit(4, S + 10 + k * 4 + i2): x = alt[k]; a.pc = (a.pc * 4 + k + 1) & 255; a.eq[ih] = (a.eq[ih] << 2 | (k & 1) + 1) & _M32; break
+        else: a.pc = a.pc * 4 & 255; a.eq[ih] = a.eq[ih] << 2 & _M32
+        sh = 32 - self.pbits; seen = self.seen; u = i + salt
+        h1 = hm(hm(u, _h64(a.pv[0])), _h64(a.pv[1])) >> sh
+        h2 = (hm(hm(hm(u, _h64(a.ps[0])), _h64(a.ps[1])), _h64(a.ps[2])) >> sh) + (1 << self.pbits)
+        h3 = (hm(hm(u, _h64(alt[0])), 7) >> sh) + (2 << self.pbits)
+        if x is None:
+            cv = (seen.get(h1, 0), _clamp64(alt[0] + seen.get(h2, 0)), seen.get(h3, 0))
+            for k in range(3):
+                if cv[k] in cv[:k]: continue
+                h = hm(17 + salt, k)
+                cx[0] = hm(h, i); cx[1] = hm(h, a.kh & 0xff); cx[2] = hm(cx[0], a.kh & 0xfff); cx[3] = hm(hm(h, a.pc), a.kh & 15)
+                if self.bit(4, S + 40 + k * 4 + i2): x = cv[k]; a.kh = (a.kh << 2 | k + 1) & _M32; break
+        if x is None:
+            a.kh = a.kh << 2 & _M32
+            x = _clamp64(p + self.num(a.role * 4 + i2, a.level(None if a.er[ih] is None else a.er[ih] >> 4, p), a.level(a.le[i - 1 & 7], p) if i else 99,
+                                      kind * 8 + i2 * 2 + (a.mb == 23)))
+        bits = (64 if a.mb == 52 else 32) if a.mb else a.s * 8; lim = 1 << (bits - 1 if a.mb or a.ty in _MESH_SIGNED else bits)
+        if not (1 - lim if a.mb else -lim if a.ty in _MESH_SIGNED else 0) <= x < lim: _bad()
+        d = _clamp64(x - alt[0]); seen[h1] = x; seen[h2] = d; seen[h3] = x; a.pv = [x, a.pv[0]]; a.ps = [d, a.ps[0], a.ps[1]]; k = 0
+        if a.mb and not x:
+            cx[0] = hm(11 + salt, i); cx[1] = hm(cx[0], a.pc); cx[2] = hm(cx[0], a.nz[ih]); k = self.bit(3, S + 5); a.nz[ih] = (a.nz[ih] * 2 + k) & 63
+        a.store(pos, x, k); a.le[ih] = l = a.off_by(x, p)
+        a.er[ih] = l * 16 if a.er[ih] is None else a.er[ih] + ((l * 16 - a.er[ih]) * 5 >> 4)
+
+    def row_hash(self, a, r):
+        h = a.nc
+        for x in a.row(r): h = _hm(h, _h64(x))
+        return h >> 16 & a.fmask
+
+    def row_hit(self, a, r, refs, kind, geo):
+        S = _M_ROLE + a.role * 150 + 60; hm = _hm; cx = self.cx; done = []; salt = a.role * 0x777
+        for f, t in refs:
+            if f is None: continue
+            b = a.raw(f)
+            if b in done: continue
+            far = 9 if geo is None else _howfar(max(abs(a.to30(x) - g) for x, g in zip(a.row(f), geo)))
+            h = hm(hm(80 + salt, t), len(done)); cx[0] = h; cx[1] = hm(h, a.rh & 0xff); cx[2] = hm(h, far + 100)
+            cx[3] = hm(hm(h, far), a.rh & 15); cx[4] = hm(hm(h, kind), a.rh & 0xfff)
+            if self.bit(5, S + t * 8 + len(done)): p = a.at(r); self.im[p:p + a.size] = b; a.rh = (a.rh << 3 | t) & _M32; return True
+            done.append(b)
+        a.rh = (a.rh << 3 | 7) & _M32
+        return False
+
+    def row(self, a, r, f, kind, geo, whole):
+        a.pc = 0
+        if whole:
+            key = f[3] if f[3] is not None else f[0]; last = None
+            if key is not None: h = self.row_hash(a, key); last = a.fol.get(h); a.fol[h] = r
+            if self.row_hit(a, r, ((f[3], 0), (f[0], 1), (f[1], 2), (f[2], 3), (last, 4)), kind, geo): return
+        elif a.role == 1 and f[0] is not None:
+            h = self.row_hash(a, f[0]); last = a.fol.get(h); a.fol[h] = r
+            if last is not None and self.row_hit(a, r, ((last, 5),), kind, None): return
+        o = range(a.nc); p = a.at(r); R = [None if k is None else a.row(k) for k in f]
+        if geo is not None: ab = [abs(x) for x in geo]; big = ab.index(max(ab)); o = ((big + 1) % 3, (big + 2) % 3, big)
+        for k, i in enumerate(o):
+            alt = [R[0][i] if R[0] else 0]
+            if geo is not None:
+                g = geo[i]
+                if k == 2:
+                    u, v = (a.to30(a.load(p + j * a.s)) for j in o[:2])
+                    if abs(u) <= _OBJ_ONE and abs(v) <= _OBJ_ONE and u * u + v * v < _OBJ_ONE * _OBJ_ONE: u = _isqrt(_OBJ_ONE * _OBJ_ONE - u * u - v * v); g = -u if g < 0 else u
+                g = a.from30(g)
+            else:
+                b = R[1][i] if R[1] else alt[0]; c = R[2][i] if R[2] else b; g = a.guess(alt[0], b, c, kind); alt += [x[i] for x in R[1:] if x]
+            self.value(a, p + i * a.s, i, alt, g, kind)
+
+    def begin(self, a):
+        if a.ty != 1: return
+        self.cx[0] = 999; a.f32 = self.bit(1, _M_FACE + 60)
+        if a.f32: a.mb = 23
+
+    def table(self, a):
+        self.begin(a)
+        for r in range(a.n): self.row(a, r, (r - 1 if r else None, r - 2 if r > 1 else None, r - 3 if r > 2 else None, None), 2, None, a.nc > 1)
+
+    # ---- faces
+    def pick(self, g, cands, frm, lim, ctx):
+        cx = self.cx; hm = _hm; done = []
+        for v, t in cands:
+            if v is None or v >= lim or v in done: continue
+            k = len(done); h = hm(hm(50 + g, t), k); ah = self.ah[g]
+            cx[0] = h; cx[1] = hm(h, ah & 0xf); cx[2] = hm(h, ah & 0xfff); cx[3] = hm(h, ctx + 0x100); cx[4] = hm(hm(h, ctx), ah & 0xff)
+            if self.bit(5, _M_PICK + g * 72 + t * 8 + k): self.ah[g] = (ah << 3 | t & 7) & _M32; return v
+            done.append(v)
+        self.ah[g] = (self.ah[g] << 3 | 7) & _M32
+        d = frm + self.num(50 + g, self.lastnb, cands[0][1], 0)
+        if not 0 <= d < lim: _bad()
+        return d
+
+    def face(self, P, c0, n):
+        hm = _hm; cx = self.cx; f = self.ix; ids = []; c2r = self.c2r; r2c = self.r2c; nfaces = self.nfaces
+        for j in range(n):
+            pr = f[c0 + j - 1] if j else self.lastr if nfaces else 0; jj = min(j, 3); j2 = min(j, 2); nv = len(c2r); cd = []
+            def cand(v, t, hint=None):
+                if v < nv and len(cd) < 16 and all(v != x[0] for x in cd): cd.append((v, t, hint))
+            if j >= 2:
+                for i, e in enumerate(self.eo[ids[0]][:-5:-1]): cand(e[1], i if j == n - 1 else i + 4, e[5])
+            if j:
+                for i, e in enumerate(self.ei[ids[j - 1]][:-5:-1]): cand(e[0], 4 + i if j >= 2 else i, e[4])
+            if nfaces:
+                for i in range(3): cand(self.p1[i], 8 + i)
+                if j: cand(ids[j - 1] + 1, 11)
+                cand(self.p1[j2] + 1, 12)
+                if nfaces > 1:
+                    for i in range(3): cand(self.p2[i], 13 + i)
+            cd = [x for x in cd if x[0] not in ids[:4]]
+            hist = self.hist; pat = self.pat; h = hm(jj * 8 + min(n, 4) * 64, 1); cx[0] = h; cx[1] = hm(h, hist & 0xfff); cx[2] = hm(h, hist & 0xffffff)
+            k = hm(h, cd[0][1] if cd else 99); cx[4] = hm(k, pat & 0xffff); cx[3] = hm(k, hist & 63); cx[5] = hm(hm(h, len(cd)), pat)
+            fresh = self.bit(6, _M_FACE + jj); self.hist = (hist << 1 | fresh) & _M32
+            R = [f[c0 + j - 1] if j else c2r[self.p1[2]] if nfaces else None, f[c0 + (0 if j == 2 and n == 3 else j - 2)] if j >= 2 else c2r[self.p1[1]] if nfaces else None, None, None]; kind = 2
+            if j == 2:
+                e = self.efind(ids[1], ids[0]); kind = 2 if n > 3 else 0
+                if e is not None: R[2] = c2r[e[2]]; kind = 1
+            elif j == 3 and n == 4: R[1] = f[c0]; R[2] = f[c0 + 1]; kind = 3
+            if R[2] is None and nfaces: R[2] = c2r[-1]
+            if fresh:
+                self.pat = (pat << 4 | 14) & _M32
+                v = self.pick(0, ((self.maxr, 0), (pr + 1, 1)), pr, self.nv, 20 + jj)
+                if r2c[v] is not None: _bad()
+                self.row(P, v, R, kind, None, False); got = nv; c2r.append(v); r2c[v] = got; self.eo.append([]); self.ei.append([]); self.refs[v] = (R, kind); self.order.append(v)
+            else:
+                got = hint = None
+                for i, (v, t, hi) in enumerate(cd):
+                    h = hm(hm(jj, 2), t); pat = self.pat; cx[0] = h; cx[1] = c1 = hm(h, i); cx[2] = hm(h, pat & 0xff); cx[3] = hm(c1, pat & 0xfff)
+                    cx[4] = hm(c1, pat); cx[5] = hm(c1, self.hist & 0x1ff)
+                    if self.bit(6, _M_FACE + 8 + j2 * 16 + t): got = v; hint = hi; self.pat = (pat << 4 | t) & _M32; break
+                if got is None:
+                    self.pat = (self.pat << 4 | 15) & _M32
+                    got = (ids[j - 1] if j else self.p1[0] if nfaces else 0) + self.num(52 + jj, self.lastnb, self.pat & 0xff, 0)
+                    if not 0 <= got < nv: _bad()
+                t0 = c2r[got]; prev = self.prev; t1 = prev.get(t0); t2 = prev.get(t1); t3 = prev.get(t2)
+                v = self.pick(1, ((hint, 2), (t0, 3), (self.maxr, 4), (t1, 5), (pr + 1, 6), (t2, 7), (t3, 8)), pr, self.nv,
+                              jj * 2 + (hint == t0) + 8 * (t1 is not None) + 16 * (hint is not None))
+                if r2c[v] is None:
+                    r2c[v] = got; prev[v] = t0; c2r[got] = v; R[3] = t0; p = P.at(v); self.im[p:p + P.size] = P.raw(t0); self.refs[v] = (R, kind); self.order.append(v)
+                elif r2c[v] != got: _bad()
+            self.maxr = max(self.maxr, v + 1); ids.append(got); f.append(v)
+        self.lastr = f[c0]
+        for j in range(n):
+            x = (j + 1) % n; e = self.efind(ids[x], ids[j])
+            if e is not None:
+                self.twin[c0 + j] = e[3]; self.nopen -= 1
+                for L in (self.eo[e[0]], self.ei[e[1]]):
+                    for i in range(len(L) - 1, -1, -1):
+                        if L[i] is e: del L[i]; break
+            elif self.nopen < self.emax:
+                e = (ids[j], ids[x], ids[(j + 2) % n], c0 + j, f[c0 + j], f[c0 + x]); self.eo[ids[j]].append(e); self.ei[ids[x]].append(e); self.nopen += 1
+        self.p2 = self.p1; self.p1 = ids[-3:]; self.nfaces += 1
+
+    def nx(self, c): j, n = self.corner[c]; return c - j if j + 1 == n else c + 1
+
+    # ---- normals and corners
+    def sums(self, P):
+        pos = [P.row(i) for i in range(self.nv)]; G = max(P.expo(x) for v in pos for x in v); c0 = 0
+        sm = [[0] * 9 for _ in pos]; psum = [[0] * 3 for _ in self.c2r]
+        for n in self.ar:
+            f = self.ix[c0:c0 + n]; c0 += n; u = [pos[v] for v in f]; E = max(P.expo(x) for v in u for x in v); o = [P.fix(x, E) for x in u[0]]
+            u = [[P.fix(x, E) - y for x, y in zip(v, o)] for v in u]; t = max(map(_top, u))
+            if not t: continue
+            t -= 25 if n > 4 else 29; u = [[_scale(x, t) for x in v] for v in u]; N = [0, 0, 0]
+            for j in range(1, n - 1): N = [x + y for x, y in zip(N, _cross(u[j], u[j + 1]))]
+            nn = _unit(N); sh = 2 * (G + 39 - E - t); N = [0 if sh > 62 else x >> sh for x in N]
+            for j, v in enumerate(f):
+                w = _angle([x - y for x, y in zip(u[(j + 1) % n], u[j])], [x - y for x, y in zip(u[j - 1], u[j])])
+                c = [x * w >> 30 for x in nn]; s = sm[v]; q = psum[self.r2c[v]]
+                for k in range(3): s[k] += c[k]; s[3 + k] += nn[k]; s[6 + k] += N[k]; q[k] += c[k]
+        return sm, psum
+
+    def normals(self, a, sm, psum):
+        for v in self.order:
+            s = sm[v]; c = self.r2c[v]; pr = [_unit(x) for x in (s[:3], s[3:6], s[6:], psum[c] if c is not None else s[:3])]; best = a.score.index(min(a.score))
+            self.row(a, v, *self.refs[v], pr[best], True); x = [a.to30(k) for k in a.row(v)]
+            for w in range(4): a.score[w] += (min(2 * _OBJ_ONE, sum(abs(k - g) for k, g in zip(x, pr[w]))) - a.score[w]) >> 3
+
+    def corners(self, a):
+        self.begin(a); last = {}; twin = self.twin
+        for c, v in enumerate(self.ix):
+            j, n = self.corner[c]; c0 = c - j; R = [c - 1 if c else None, c - 2 if c > 1 else None, None, last.get(v)]; kind = 2
+            t = twin.get(c); q = twin.get(c - 1 if j else c + n - 1)
+            if t is not None and self.nx(t) < c: R[3] = self.nx(t)
+            elif q is not None and q < c: R[3] = q
+            if j > 1 and j == n - 1:
+                R[1] = c0; kind = 0; t = twin.get(c0)
+                if n == 4: R[2] = c0 + 1; kind = 3
+                elif n == 3 and t is not None and self.corner[t][1] == 3:
+                    x = self.nx(t); y = self.nx(x)
+                    if x < c0 and y < c0 and t < c0 and a.raw(t) == a.raw(c0 + 1) and a.raw(x) == a.raw(c0): R[2] = y; kind = 1
+            self.row(a, c, R, kind, None, True); last[v] = c
+
+    def mesh(self):
+        nva, nca, ns = self.words(3)
+        if not nva or nva > 256 or nca > 256 or ns > self.n // 3: _bad()
+        A = []; self.nv = 0
+        for i in range(nva):
+            A.append(_MeshArray(self, self.nv)); self.nv = A[0].n
+            if A[0].role != 1: _bad()
+        segs = []; nf = 0
+        for _ in range(ns):
+            w, arity, k, off, gap = self.words(5); ty = w & 15; cnt = w >> 8 & 7
+            if (w & ~0x71f or not 2 <= ty <= 7 or cnt == 3 or cnt > 4 or (not arity and not cnt) or 0 < arity < 3 or arity > 255 or not k
+                    or k > self.n // 3 - nf or off > self.n or gap > self.n): _bad()
+            nf += k; segs.append((_MESH_SIZE[ty], "big" if w >> 4 & 1 else "little", cnt, arity, k, off, gap))
+        self.begin(A[0]); self.ar = []; self.corner = []; place = []; a = b = 3; cx = self.cx
+        for s, end, cnt, arity, k, p, gap in segs:
+            for _ in range(k):
+                v = arity
+                if not v:
+                    cx[0] = _hm(60, a); cx[1] = _hm(cx[0], b); v = a if self.bit(2, _M_FACE + 61) else a + self.num(56, min(a, 9), 0, 0); b = a; a = v
+                    if not 3 <= v <= 255: _bad()
+                self.claim(p, cnt + v * s)
+                if cnt: self.im[p:p + cnt] = v.to_bytes(cnt, end)
+                self.ar.append(v); place.append((p + cnt, s, end)); self.corner += [(j, v) for j in range(v)]; p += cnt + v * s + gap
+        C = []
+        for _ in range(nca):
+            if not self.corner: _bad()
+            C.append(_MeshArray(self, len(self.corner)))
+            if C[-1].role in (1, 2): _bad()
+        self.ix = []; self.twin = {}; self.c2r = []; self.r2c = [None] * self.nv; self.prev = {}; self.eo = []; self.ei = []; self.refs = {}; self.order = []
+        self.nopen = self.nfaces = self.lastr = self.hist = self.pat = self.maxr = 0; self.ah = [0, 0]; self.emax = self.n // 16 + 1024; self.p1 = self.p2 = [0] * 3; c = 0
+        for n, (p, s, end) in zip(self.ar, place):
+            self.face(A[0], c, n)
+            for j in range(n):
+                v = self.ix[c + j]
+                if v >> 8 * s: _bad()
+                self.im[p + j * s:p + j * s + s] = v.to_bytes(s, end)
+            c += n
+        R = (None,) * 4
+        for i in range(self.nv):
+            if i not in self.refs: self.row(A[0], i, R, 2, None, False); self.refs[i] = (R, 2); self.order.append(i); R = (i, R[0], R[1], None)
+        sm = None
+        for a in A[1:]:
+            self.begin(a)
+            if a.role == 2 and nf:
+                if sm is None: sm = self.sums(A[0])
+                self.normals(a, *sm)
+            else:
+                for v in self.order: self.row(a, v, *self.refs[v], None, a.nc > 1)
+        for a in C: self.corners(a)
+
+    def run(self):
+        while self.lp < len(self.lay):
+            k, = self.words(1)
+            if k > 1: _bad()
+            if k: self.mesh(); continue
+            a = _MeshArray(self, 0)
+            if a.role == 2: a.role = 0
+            self.table(a)
+        if self.ip != len(self.p): _bad()
+        free = [i for i, u in enumerate(self.used) if not u]
+        if len(free) != len(self.rest): _bad()
+        for i, x in zip(free, self.rest): self.im[i] = x
+        return bytes(self.im)
+
+def mesh_decode(payload, layout, rest, n: int) -> bytes:
+    """Decode a vulp-mesh stream. A transcription of vulp_mesh.c; very slow."""
+    return _MESH(bytes(payload), bytes(layout), bytes(rest), n).run()
+
 # ---------------------------------------------------------------- deflate again (for vulp-3mf)
 # What vulp/vulp_zip.c does, which follows zlib and miniz decision by decision. Python's own zlib module will not do: other
 # builds of it (zlib-ng, for one) write other bytes. Slow (about 200 KB/s).

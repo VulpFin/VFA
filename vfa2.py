@@ -30,7 +30,7 @@ reference vulp_ref.py (slow, same results). The writer picks a filter per chunk 
 sample and records why in the index (ROUTING record). Standard library only otherwise, plus 'cryptography' for
 encrypted archives (exactly what VFA1 needs).
 """
-import collections, hashlib, io, json, os, struct, threading, zlib
+import collections, hashlib, io, itertools, json, os, re, struct, threading, zlib
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
@@ -54,8 +54,8 @@ def _trace(message:str):
 
 MAGIC = b"VFA2"
 END_MAGIC = b"/VFA2"
-SPEC_VERSION = 7            # the VFA2.md revision this code writes (2 = M3: tANS + filters, 3 = M4: vulp-lz + dedup,
-                            # 4 = M5: vulp-cm, 5: vulp-stl, 6: vulp-obj, 7: vulp-3mf)
+SPEC_VERSION = 8            # the VFA2.md revision this code writes (2 = M3: tANS + filters, 3 = M4: vulp-lz + dedup,
+                            # 4 = M5: vulp-cm, 5: vulp-stl, 6: vulp-obj, 7: vulp-3mf, 8: vulp-mesh)
 READER_VERSION = 1          # archives whose min_reader_version is above this are refused
 
 HDR = struct.Struct("<4sHHHIIBBBBII16s")      # magic, header_size, spec_version, min_reader, required, optional,
@@ -102,14 +102,14 @@ class Codec:
     def __init__(self, cid, name, encode=None, decode=None):
         self.id, self.name, self.encode, self.decode = cid, name, encode, decode
 
-NATIVE_API = 7                               # vulp.h VULP_VERSION this code needs (2: vulp-lz, cdc; 3: optimal parser;
-                                             # 4: vulp-cm; 5: vulp-stl; 6: vulp-obj; 7: vulp-3mf)
+NATIVE_API = 8                               # vulp.h VULP_VERSION this code needs (2: vulp-lz, cdc; 3: optimal parser;
+                                             # 4: vulp-cm; 5: vulp-stl; 6: vulp-obj; 7: vulp-3mf; 8: vulp-mesh)
 NATIVE_PROBLEM = ""                          # why the C extension is not used, if it is not
 try:
     import _vulp as _native                  # C codec core (build_vulp.py)
     if getattr(_native, "VERSION", 0) < NATIVE_API or not all(hasattr(_native, f) for f in ("lz_encode", "lz_decode", "cdc", "cm_encode", "cm_decode",
                                                                                            "stl_probe", "stl_encode", "stl_decode", "obj_encode", "obj_decode",
-                                                                                           "deflate", "deflate_find")):
+                                                                                           "deflate", "deflate_find", "mesh_encode", "mesh_decode")):
         # a module built from older sources (e.g. left over from M3): never call into it half-way
         NATIVE_PROBLEM = (f"the _vulp extension at {getattr(_native, '__file__', '?')} is out of date (API "
                           f"{getattr(_native, 'VERSION', 0)}, need {NATIVE_API}); rebuild it with: python build_vulp.py")
@@ -264,16 +264,16 @@ def is_3mf(path, head) -> bool:
     """A 3MF model (a ZIP file), by its name and its first bytes."""
     return str(path).lower().endswith(".3mf") and bytes(head[:4]) == b"PK\3\4"
 
-def _mf_stream(data, pos, size, text):
-    """Decode one stream of a vulp-3mf payload at pos: (bytes, position after it)."""
-    if len(data) - pos < MF_STREAM.size: raise VFAError("vulp-3mf data is cut short")
+def _mf_stream(data, pos, size, text, name="vulp-3mf"):
+    """Decode one stream of a vulp-3mf (or vulp-mesh) payload at pos: (bytes, position after it)."""
+    if len(data) - pos < MF_STREAM.size: raise VFAError(f"{name} data is cut short")
     cid, plen, n = MF_STREAM.unpack_from(data, pos); pos += MF_STREAM.size
-    if len(data) - pos < plen + n: raise VFAError("vulp-3mf data is cut short")
+    if len(data) - pos < plen + n: raise VFAError(f"{name} data is cut short")
     params = bytes(data[pos:pos + plen]); pos += plen; body = bytes(data[pos:pos + n]); pos += n
     if cid == CODER_OBJ and text:
         if params != bytes((OBJ_MODEL,)) or body[5:6] != b"\1": raise VFAError("vulp-3mf model text has unknown parameters")
         return _vulp_call(_native.obj_decode, body, size), pos
-    if cid not in (0, CODER_CM, CODER_LZ): raise VFAError(f"vulp-3mf data uses coder {cid}, which is not allowed there")
+    if cid not in (0, CODER_CM, CODER_LZ): raise VFAError(f"{name} data uses coder {cid}, which is not allowed there")
     return CODERS[cid].decode(params, body, size), pos
 
 def _mf_decode(params, data, raw_size):
@@ -303,6 +303,32 @@ def _mf_decode(params, data, raw_size):
         out += _vulp_call(_native.deflate, b, how & ~MF_TEXT, packed) if how else b
     return bytes(out)
 
+MESH_MODEL, MESH_MAXRAW = 1, 1 << 28         # vulp-mesh params: model (1)
+MESH_HEAD = struct.Struct("<II")             # sizes of the layout and of the rest
+MESH_CHUNK = 1 << 26                         # writer: largest file for vulp-mesh (it cannot be cut)
+MESH_TYPES = {"char": 2, "int8": 2, "uchar": 3, "uint8": 3, "short": 4, "int16": 4, "ushort": 5, "uint16": 5, "int": 6, "int32": 6,
+              "uint": 7, "uint32": 7, "float": 0, "float32": 0, "double": 1, "float64": 1}       # PLY names; number types of a layout
+MESH_SIZES = (4, 8, 1, 1, 2, 2, 4, 4, 8)
+ROLE_GEN, ROLE_POS, ROLE_NRM, ROLE_UV, ROLE_COL = range(5)
+
+def mesh_model_bytes(raw_size: int, tbits: int = CM_MAXBITS) -> int:
+    """The most memory one vulp-mesh encoder or decoder can use for a chunk of raw_size bytes, besides the chunk: 42 MiB
+    of tables, 13 bytes per byte (vulp.h), the layout and the rest; or vulp-cm for the rest."""
+    return max((42 << 20) + 16 * raw_size, cm_model_bytes(tbits) + 3 * raw_size)
+
+def _mesh_decode(params, data, raw_size):
+    if len(params) < 1: raise VFAError("vulp-mesh parameters are missing")
+    if params[0] != MESH_MODEL:
+        raise VFAError(f"vulp-mesh model {params[0]} is not implemented by this reader (VFA2 spec {SPEC_VERSION}). "
+                       "Use a newer VFA.")
+    if len(params) != 1: raise VFAError(f"vulp-mesh parameters must be 1 byte, not {len(params)}")
+    if raw_size > MESH_MAXRAW: raise VFAError("vulp-mesh chunk is too large")
+    if len(data) < MESH_HEAD.size: raise VFAError("vulp-mesh data is cut short")
+    data = memoryview(data); nlay, nrest = MESH_HEAD.unpack_from(data)
+    if nlay > raw_size + 1024 or nrest > raw_size: raise VFAError("vulp-mesh data unpacks to too much")
+    layout, pos = _mf_stream(data, MESH_HEAD.size, nlay, False, "vulp-mesh"); rest, pos = _mf_stream(data, pos, nrest, False, "vulp-mesh")
+    return _vulp_call(_native.mesh_decode, data[pos:], layout, rest, raw_size)
+
 def _filter_codec(fid, name):
     """Filters in this revision are size-preserving bijections; params are the filter's own bytes (VFA2.md)."""
     return Codec(fid, name, lambda raw, params=b"": (params, _vulp_call(_native.filter_fwd, fid, params, raw)),
@@ -314,12 +340,14 @@ CODERS: Dict[int, Codec] = {0: Codec(0, "stored", _stored_encode, _stored_decode
                             3: Codec(3, "vulp-lz", _lz_encode, _lz_decode),
                             4: Codec(4, "vulp-stl", None, _stl_decode),      # written by Writer2(stl=True) only
                             5: Codec(5, "vulp-obj", None, _obj_decode),      # written by Writer2(obj=True) only
-                            6: Codec(6, "vulp-3mf", None, _mf_decode)}       # written by Writer2(mf=True) only
+                            6: Codec(6, "vulp-3mf", None, _mf_decode),       # written by Writer2(mf=True) only
+                            7: Codec(7, "vulp-mesh", None, _mesh_decode)}    # written by Writer2(ply=True) only
 CODER_CM = 2
 CODER_LZ = 3
 CODER_STL = 4
 CODER_OBJ = 5
 CODER_3MF = 6
+CODER_MESH = 7
 FILTERS: Dict[int, Codec] = {0: _filter_codec(0, "none"), 1: _filter_codec(1, "delta"), 2: _filter_codec(2, "shuffle"),
                              3: _filter_codec(3, "bcj-x86"), 4: _filter_codec(4, "bcj-arm64")}
 SEGMENTED = 6
@@ -652,6 +680,106 @@ def _encode_3mf_chunk(raw, coder, filt, level):
     if _mesh_wins(payload, other): return 0, b"", CODER_3MF, bytes((MF_MODEL,)), payload, {"why": f"3MF model; {sizes}: kept vulp-3mf"}
     return (*other[:5], {**(other[5] or {}), "why": f"3MF model, but {sizes}; {(other[5] or {}).get('why', '')}"})
 
+def is_ply(path, head) -> bool:
+    """A binary PLY file, by its name and its first bytes."""
+    return str(path).lower().endswith(".ply") and re.match(rb"ply\r?\n(?:[^\n]*\n){0,9}?format binary_(little|big)_endian ", bytes(head)) is not None
+
+def _array(role, ty, big, nc, n, off, step, per=1):
+    """One array of a layout: n rows of nc numbers, in runs of per rows that start step bytes apart."""
+    return role | ty << 8 | big << 12, nc, n, off, step, per
+
+def _ply_layouts(raw):
+    """Layouts for a binary PLY file, best first. Whatever they get wrong, mesh_encode refuses or the rest holds."""
+    end = re.compile(rb"^end_header\r?\n", re.M).search(raw, 0, 1 << 16)
+    if not end: return
+    big = False; elements = []
+    try:
+        for line in raw[:end.start()].decode("latin-1").splitlines():
+            w = line.split()
+            if not w: continue
+            if w[0] == "format": big = w[1] == "binary_big_endian"
+            elif w[0] == "element": elements.append((w[1], int(w[2]), []))
+            elif w[0] == "property": elements[-1][2].append((w[-1], *(MESH_TYPES[x] for x in (w[2:4] if w[1] == "list" else w[1:2]))))
+    except (IndexError, KeyError, ValueError): return
+    pos = end.end(); verts = None; faces = None; corner = []; tables = []
+
+    def scalars(props, n, first, step):                   # neighbours with the same type and meaning become one array
+        out = []; last = None; off = first
+        for name, ty in props:
+            if name in ("x", "y", "z"): key = (ROLE_POS, 0)
+            elif name in ("nx", "ny", "nz"): key = (ROLE_NRM, 0)
+            elif re.fullmatch(r"(diffuse_)?(red|green|blue)|alpha|[rgb]", name): key = (ROLE_COL, 0)
+            elif re.fullmatch(r"texture_[uv]|[uvst]", name): key = (ROLE_UV, 0)
+            else: key = (ROLE_GEN, name.rstrip("0123456789"))
+            if (key, ty) == last and out[-1][1] < 64: out[-1][1] += 1
+            else: out.append([key[0], 1, ty, off]); last = (key, ty)
+            off += MESH_SIZES[ty]
+        bad = [r for r, nc, ty, _ in out if (r == ROLE_POS and (nc != 3 or ty > 1)) or (r == ROLE_NRM and (nc != 3 or ty > 5))]
+        # packed bits (compressed splats) are not numbers: they stay in the rest
+        return [_array(ROLE_GEN if r in bad else r, ty, big, nc, n, o, step) for r, nc, ty, o in out if ty != 7]
+    for name, n, props in elements:
+        if not n or not props: continue
+        if all(len(p) == 2 for p in props):
+            step = sum(MESH_SIZES[p[1]] for p in props)
+            if pos + n * step > len(raw): break
+            a = scalars(props, n, pos, step); pos += n * step
+            if name == "vertex" and a and a[0][0] & 255 == ROLE_POS: verts = a
+            else: tables += a
+            continue
+        # lists: if every row is like the first one, this is a table too; else the rows can only be walked
+        off = pos; parts = []; step = 0; same = True
+        for p in props:
+            count = 0; size = MESH_SIZES[p[1]]
+            if len(p) == 3:
+                if off + size > len(raw): return
+                count = int.from_bytes(raw[off:off + size], "big" if big else "little"); size += count * MESH_SIZES[p[2]]
+            parts.append((p, off, count)); off += size
+        step = off - pos; same = pos + n * step <= len(raw)
+        for p, o, count in parts:
+            if len(p) == 3 and same: same = all(raw[o + k:pos + n * step:step] == raw[o + k:o + k + 1] * n for k in range(MESH_SIZES[p[1]]))
+        index = next((x for x in parts if len(x[0]) == 3 and x[0][0] in ("vertex_indices", "vertex_index")), None)
+        whole = index and name == "face" and not faces and 2 <= index[0][2] <= 7
+        if not same:
+            if whole and sum(len(p) == 3 for p in props) == 1:
+                gap = sum(MESH_SIZES[p[1]] for p in props if len(p) == 2)
+                faces = (index[0][2] | big << 4 | MESH_SIZES[index[0][1]] << 8, 0, n, index[1], gap)
+            break
+        scalar = [x for x in parts if len(x[0]) == 2]
+        for p, o, _ in scalar: tables += scalars([p], n, o, step)
+        if whole and 3 <= index[2] <= 255:
+            p, o, count = index; c = MESH_SIZES[p[1]]
+            faces = (p[2] | big << 4 | c << 8, count, n, o, step - c - count * MESH_SIZES[p[2]])
+        for p, o, count in parts:
+            if len(p) == 2 or not count or (faces and index and p is index[0]) or p[2] == 7: continue
+            o += MESH_SIZES[p[1]]
+            if faces and index and p[0] == "texcoord" and count == 2 * index[2]: corner.append(_array(ROLE_UV, p[2], big, 2, n * index[2], o, step, index[2]))
+            else: tables.append(_array(ROLE_GEN, p[2], big, 1, n * count, o, step, count))
+        pos += n * step
+    def words(*groups): return struct.pack(f"<{sum(map(len, groups))}I", *itertools.chain(*groups))
+    plain = list(itertools.chain(*((0, *a) for a in tables)))
+    if verts:
+        if faces: yield words((1, len(verts), len(corner), 1), *verts, faces, *corner, plain)
+        yield words((1, len(verts), 0, 0), *verts, plain)
+    elif tables: yield words(plain)
+
+def _encode_ply_chunk(raw, coder, filt, level):
+    """Encode a PLY file with vulp-mesh, or as an ordinary chunk of `coder` if that does not pay off. A pure worker
+    operation like _encode_chunk."""
+    fid, fp, info = route(raw, None, CODER_LZ) if filt is None else (*filt, {"why": "forced (--filter)"})
+    other = _encode_chunk(raw, coder, fid, fp, level, info)
+    for layout in _ply_layouts(bytes(raw)):
+        made = _native.mesh_encode(raw, layout)
+        if made is not None: break
+    else: return (*other[:5], {**(other[5] or {}), "why": f"PLY model that vulp-mesh does not take; {(other[5] or {}).get('why', '')}"})
+    body, rest = made; payload = bytearray(MESH_HEAD.pack(len(layout), len(rest)))
+    for data in (layout, rest):
+        cid, cparams, packed = _encode_chunk(data, coder, 0, b"", level)[2:5] if data else (0, b"", b"")
+        payload += MF_STREAM.pack(cid, len(cparams), len(packed)) + cparams + packed
+    payload = bytes(payload + body)
+    sizes = f"vulp-mesh {len(payload)} B ({len(rest)} B of the file left to {CODERS[coder].name}), {CODERS[other[2]].name} {len(other[4])} B"
+    if _mesh_wins(payload, other): return 0, b"", CODER_MESH, bytes((MESH_MODEL,)), payload, {"why": f"PLY model; {sizes}: kept vulp-mesh"}
+    return (*other[:5], {**(other[5] or {}), "why": f"PLY model, but {sizes}; {(other[5] or {}).get('why', '')}"})
+
 # ---------------------------------------------------------------- writer
 
 class Writer2:
@@ -668,7 +796,7 @@ class Writer2:
                  header_extra: bytes = b"", min_reader: int = 1, required_extra: int = 0, cdc: bool = False,
                  progress: Optional[Callable[[int], None]] = None, executor=None, max_pending: int = 1,
                  base: "Optional[Archive2]" = None, stl: bool = False, obj: bool = False,
-                 mf: bool = False):
+                 mf: bool = False, ply: bool = False):
         """coder: 0 stored, 1 vulp-tans. filt: a filter id, an (id, params) tuple, or None = choose per chunk
         (classify(); needs a real coder). A chunk the coder cannot shrink is stored instead.
         header_extra / min_reader / required_extra exist so tests can write what a future VFA would.
@@ -678,11 +806,13 @@ class Writer2:
         stl: put binary STL files into chunks of their own, coded with vulp-stl where that is smaller (coder must be
         vulp-lz or vulp-cm, which code the rest).
         obj: the same for OBJ files with vulp-obj.
-        mf: the same for 3MF files with vulp-3mf."""
+        mf: the same for 3MF files with vulp-3mf.
+        ply: the same for binary PLY files with vulp-mesh."""
+        if ply and coder not in (CODER_LZ, CODER_CM): raise ValueError("ply needs coder vulp-lz or vulp-cm")
         if obj and coder not in (CODER_LZ, CODER_CM): raise ValueError("obj needs coder vulp-lz or vulp-cm")
         if mf and coder not in (CODER_LZ, CODER_CM): raise ValueError("mf needs coder vulp-lz or vulp-cm")
         if stl and coder not in (CODER_LZ, CODER_CM): raise ValueError("stl needs coder vulp-lz or vulp-cm")
-        self.stl = stl; self.obj = obj; self.mf = mf
+        self.stl = stl; self.obj = obj; self.mf = mf; self.ply = ply
         if not (1 << 12) <= chunk_size <= MAX_CHUNK: raise ValueError("chunk_size must be 4 KiB .. 1 GiB")
         if coder not in CODERS or CODERS[coder].encode is None: raise ValueError(f"coder {coder} cannot encode")
         if isinstance(filt, int): filt = (filt, b"")
@@ -853,7 +983,7 @@ class Writer2:
 
     def _chunk(self, raw, mesh=None) -> int:
         """Write raw as a chunk, unless it is stored already; returns its index. mesh: (function, arguments) for a
-        chunk with a mesh coder of its own: _encode_stl_chunk, _encode_obj_chunk or _encode_3mf_chunk."""
+        chunk with a mesh coder of its own: _encode_stl_chunk, _encode_obj_chunk, _encode_3mf_chunk or _encode_ply_chunk."""
         h = hashlib.sha256(raw).digest() if self.dedup else None
         if h is not None and h in self.by_hash:
             idx = self.by_hash[h]
@@ -1003,6 +1133,7 @@ class Writer2:
         if self.stl: self._add_stl(e, src)
         if self.obj: self._add_whole(e, src, is_obj, OBJ_CHUNK, _encode_obj_chunk)
         if self.mf: self._add_whole(e, src, is_3mf, MF_CHUNK, _encode_3mf_chunk)
+        if self.ply: self._add_whole(e, src, is_ply, MESH_CHUNK, _encode_ply_chunk)
         if not self.cdc:
             while True:
                 b = src.read(piece)
