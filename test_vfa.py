@@ -2924,6 +2924,10 @@ def t2_ply(work, quick):
     for a in (b"-5", b"4294967296", b"99999999999", b"x"):
         for k, w in enumerate((b"element vertex ", b"element face ")):
             i = mid.index(w) + len(w); odd[f"{a} {w}"] = mid[:i] + a + mid[mid.index(b"\n", i):]
+    e = mid.index(b"end_header"); lines = mid[:e].split(b"\n")[:-1]                  # every line cut short after every word
+    for i in range(1, len(lines)):
+        w = lines[i].split()
+        for k in range(len(w)): odd[f"line {i}, {k} words"] = b"\n".join(lines[:i] + [b" ".join(w[:k])] + lines[i + 1:]) + b"\n" + mid[e:]
     for nm, x in odd.items():
         try:
             fid, _, cid, cp, pay, _ = V2._encode_ply_chunk(x, V2.CODER_LZ, None, 5)

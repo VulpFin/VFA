@@ -706,7 +706,9 @@ def _ply_layouts(raw):
             if not w: continue
             if w[0] == "format": big = w[1] == "binary_big_endian"
             elif w[0] == "element": elements.append((w[1], int(w[2]), []))
-            elif w[0] == "property": elements[-1][2].append((w[-1], *(MESH_TYPES[x] for x in (w[2:4] if w[1] == "list" else w[1:2]))))
+            elif w[0] == "property":
+                if len(w) != (5 if w[1] == "list" else 3): return
+                elements[-1][2].append((w[-1], *(MESH_TYPES[x] for x in (w[2:4] if w[1] == "list" else w[1:2]))))
     except (IndexError, KeyError, ValueError): return
     pos = end.end(); verts = None; faces = None; corner = []; tables = []
 
