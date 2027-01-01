@@ -89,6 +89,7 @@ def base_pyinstaller_args(debug=False):
         "--paths", str(ROOT),
         "--hidden-import", "vfa_extract",
         "--hidden-import", "vfa2",
+        "--hidden-import", "vfa2_recovery",
         "--hidden-import", "xxhash",
         # VFA2 codecs: the C extension (built by build_vulp.py) and the pure-Python reference it falls back to
         "--hidden-import", "_vulp",
@@ -159,6 +160,7 @@ def build_sfi(debug=False, name_suffix="", icon_path=None, noconsole=False):
         "--paths", str(ROOT),
         "--hidden-import", "vfa_extract",
         "--hidden-import", "vfa2",
+        "--hidden-import", "vfa2_recovery",
         "--hidden-import", "sfi_gui",
         "--hidden-import", "tkinter",
         "--hidden-import", "xxhash",

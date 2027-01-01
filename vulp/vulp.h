@@ -12,9 +12,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define VULP_VERSION 9               /* bump when the API grows or encoder output changes (2: vulp-lz, cdc;
+#define VULP_VERSION 10              /* bump when the API grows or encoder output changes (2: vulp-lz, cdc;
                                         3: optimal parser at levels 7-9; 4: vulp-cm; 5: vulp-stl; 6: vulp-obj;
-                                        7: vulp-3mf; 8: vulp-mesh; 9: vulp-scene) */
+                                        7: vulp-3mf; 8: recovery data;
+                                        9: vulp-mesh; 10: vulp-scene) */
 
 #define VULP_OK          0
 #define VULP_E_CORRUPT  -1           /* the encoded data is invalid; never "best effort" output */
@@ -117,5 +118,9 @@ size_t vulp_cdc(const uint8_t *in, size_t n, uint32_t min_size, unsigned avg_log
                 uint64_t *cuts, size_t max_cuts);
 
 const char *vulp_strerror(int err);
+
+/* Recovery data (vulp_rs.c): out = matrix x data over GF(2^8) with polynomial 0x11d. matrix: rows x cols bytes, row by
+ * row; data: cols blocks of size bytes, one after the other; out: rows such blocks. rows and cols: 1..255. */
+int vulp_rs_apply(const uint8_t *matrix, size_t rows, size_t cols, const uint8_t *data, size_t size, uint8_t *out);
 
 #endif
