@@ -9,7 +9,7 @@ VFA correctness harness (VFA1 and VFA2). No pytest needed:
     python test_vfa.py --big            # also the >4 GiB single-file tests (needs ~13 GB free, slow)
     python test_vfa.py --fuzz 5000      # more fuzz cases per archive (default 600)
     python test_vfa.py --only fuzz,ra   # groups: roundtrip,sample,encrypt,append,ra,refuse,paths,fuzz,determinism,sfx,signed,
-                                        #         codec,native,lz,cm,stl,obj,3mf,ply,fbx,glb,dedup,big
+                                        #         codec,native,lz,cm,stl,obj,3mf,ply,fbx,glb,dedup,create,big
 
 What "pass" means:
   roundtrip     every file comes back byte-identical (all methods x solid/non-solid, multi-block, edge-case files)
@@ -23,9 +23,10 @@ What "pass" means:
   native        (VFA2) the C codec built by every available compiler at -O0 and -O3 (MSVC /Od and /O2 on Windows)
                 gives identical output; no float/double in the codec source (C and Python, AST-checked); no
                 floating-point instruction in the compiled object; sanitizer (ASan+UBSan) fuzz of the C decoder
+  create        jobs of the creation window: names, options, encryption, failure and cancelling; with a display, the window too
 Failing fuzz inputs are saved to ./fuzz_failures/ for reproduction.
 """
-import os, re, sys, io, json, struct, shutil, hashlib, random, tempfile, subprocess, pathlib, time, contextlib, traceback, argparse
+import itertools, os, re, sys, io, json, struct, shutil, hashlib, random, tempfile, subprocess, pathlib, time, contextlib, traceback, argparse
 import multiprocessing as mp
 from typing import Tuple
 
@@ -1629,6 +1630,38 @@ def obj_text(n, fmt="%.6f", quads=False, form="v/t/n", seed=1, colour=False, crl
         out.append("f " + " ".join(form.replace("v", str(ix(v, len(pos)))).replace("t", str(ix(t, len(uvl)))).replace("n", str(ix(v, len(pos)))) for v, t in f))
     return ("\r\n" if crlf else "\n").join(out + [""]).encode()
 
+def obj_payload(formats, templates, exceptions, n):
+    """A vulp-obj payload by hand: one line per template, all new, and every number an exception. The reference decoder runs
+    backwards: it is told each decision, and the bytes it would read are written down."""
+    import vulp_ref as R
+    class Out(bytearray):
+        def __len__(self): return 1 << 30
+        def __getitem__(self, i):
+            if isinstance(i, slice) or i < 30: return head[i]
+            out.append(z.x2 >> 24); return 0
+    class W(R._OBJ):
+        plan = (); texts = None
+        def bit(self, nc, ms):
+            b = self.plan.pop(0) if self.plan else int(ms == 2900)      # 2900: is this number an exception?
+            self.x = self.x1 if b else self.x2; return super().bit(nc, ms)
+        def num(self, id, a, b, c):
+            v = self.val; nb = v.bit_length(); self.plan = [nb >> i & 1 for i in range(5, -1, -1)] + ([0] + [v >> i & 1 for i in range(nb - 2, -1, -1)] if nb else [])
+            return super().num(id, a, b, c)
+        def text(self, kind):
+            s = self.texts.pop(0); self.val = len(s); get = self.num
+            def num(*a): r = get(*a); self.plan = [c >> i & 1 for c in s for i in range(7, -1, -1)]; return r
+            self.num = num
+            try: return super().text(kind)
+            finally: del self.num; self.val = len(self.tpl) + 1
+    head = struct.pack("<IBB", len(templates), 0, 0) + formats + bytes(4); out = bytearray(); z = W(head, n); z.p = Out(); z.val = 0; z.texts = [*templates, *exceptions]
+    try: z.run()
+    except ValueError: pass                               # it refuses what it has just written
+    return head[:26] + bytes(out) + z.x1.to_bytes(4, "big")
+
+def _try(f, *a):
+    try: return f(*a)
+    except ValueError: return None
+
 def t2_obj(work, quick):
     import vfa2 as V2, vulp_ref as R
     try: import _vulp as C
@@ -1684,6 +1717,25 @@ def t2_obj(work, quick):
         if res[0] != res[1]: disagree.append((it, how))
     check(f"vfa2 obj: corrupted payloads never crash either decoder {stats}", not crash, str(crash[:3]))
     check("vfa2 obj: C and reference decoders agree on corrupted payloads (accept/refuse and bytes)", not disagree, str(disagree[:5]))
+    # payloads no encoder writes, which would take far more memory than their size allows
+    T3 = b"v \1 \1 \1\n"; fmt = bytes((0, 0, 0, 0, 3)) + bytes((0, 0, 0, 0, 0)) + bytes((0, 0, 0, 0, 3)) + bytes(5); exc = b"12345678901234567890"
+    made = {"good": (obj_payload(fmt, [T3], [exc] * 3, 65), 65), "numbers that touch": (obj_payload(fmt, [b"v \1\1\1\n"], [exc] * 3, 63), 63),
+            "more text than the file holds": (obj_payload(fmt, [T3], [exc] * 3, 40), 40)}
+    got = {nm: [_try(impl.obj_decode, *a) for impl in (C, R)] for nm, a in made.items()}
+    check("vfa2 obj: numbers with nothing between them, and more text than fits, are refused (C and reference)",
+          got == {"good": [b"v " + b" ".join([exc] * 3) + b"\n"] * 2, "numbers that touch": [None] * 2, "more text than the file holds": [None] * 2}, str(got))
+    if sys.platform != "linux": skip("vfa2 obj: memory for a file of short lines that are all different", "measured on Linux only")
+    else:                                                 # every line is its own template
+        code = ("import itertools, _vulp as C\n"
+                "d = bytearray()\nfor t in itertools.islice(itertools.product(range(35, 105), repeat=3), 300000): d += b'%c%c%c\\n' % t\n"
+                "rss = lambda: next(int(l.split()[1]) * 1024 for l in open('/proc/self/status') if l.startswith('VmHWM'))\n"
+                "a = rss(); e = C.obj_encode(d); assert C.obj_decode(e, len(d)) == d; print(len(d), rss() - a)")
+        r = subprocess.run([sys.executable, "-c", code], cwd=HERE, capture_output=True, text=True); size, used = map(int, r.stdout.split()) if r.returncode == 0 else (1, 1 << 40)
+        check(f"vfa2 obj: short lines that are all different take at most 14 bytes of memory each, besides 6 MiB ({used / size:.1f} in all)", used <= 14 * size + (6 << 20), r.stderr[-300:])
+    # lines made to have one hash value in the encoder's table of templates (each pair of 3 letters leaves it the same)
+    p = b':P+FS9*Y7GJ(;hSh/B9mNpeo/^0Z1JP/Gc2pKIRuiw-MmOB^GR=K=c9)-qIP;u1GTm(R)d=Se;OgDd'
+    p = [(p[i:i + 3], p[i + 3:i + 6]) for i in range(0, len(p), 6)]; lines = [b"".join(x) for x in itertools.product(*p)]
+    check("vfa2 obj: a file made to slow down the encoder's search is left to the other coders", C.obj_encode(b"\n".join(lines)) is None and C.obj_encode(b"\n".join(lines[:2000])) is not None)
     # 3. the archive: who gets vulp-obj, every mode round-trips, same bytes for any thread count
     top = work / "obj_src"; shutil.rmtree(top, ignore_errors=True); d = top / "m"; d.mkdir(parents=True)
     big = obj_text(12, seed=5); mid = obj_text(4, seed=6, form="v//n"); assert len(big) > 60_000 and 4096 < len(mid) < 1 << 14
@@ -1885,6 +1937,13 @@ def t2_3mf(work, quick):
     check(f"vfa2 3mf: {len(zips)} kinds of 3MF file are unpacked and come back exactly, {len(not_ours)} others are left alone", not bad, str(bad[:5]))
     bomb = zip_of([("3D/a.model", 9, b"<a>" + bytes(9_000_000 if not quick else 2_000_000))]); s = V2._mf_split(bomb)
     check("vfa2 3mf: a ZIP that unpacks to far more than its size is not unpacked", s is None and len(bomb) < 20_000)
+    # one stream that no method makes, listed 200 times: looked at once
+    odd = flush(xml_text(4)); one = zip_of([("3D/a.model", lambda d: odd, xml_text(4))]); i = one.index(b"PK\1\2"); j = one.index(b"PK\5\6")
+    many = one[:i] + one[i:j] * 200 + b"PK\5\6" + struct.pack("<HHHHIIH", 0, 0, 200, 200, (j - i) * 200, i, 0); saved = V2._native; calls = []
+    class Count: deflate_find = staticmethod(lambda a, b: calls.append(len(a)) or C.deflate_find(a, b))
+    try: V2._native = Count; s = V2._mf_split(many)
+    finally: V2._native = saved
+    check("vfa2 3mf: a stream that the ZIP lists 200 times is tried once", s is None and len(calls) == 1, f"{len(calls)} times")
     # payloads that break a rule
     _, _, _, cp, pay, _ = V2._encode_3mf_chunk(good, V2.CODER_LZ, None, 5); count, nr, nt = V2.MF_HEAD.unpack_from(pay); H = V2.MF_HEAD.size; P = V2.MF_PART
     tab = [P.unpack_from(pay, H + i * P.size) for i in range(count)]; k = next(i for i, p in enumerate(tab) if p[0] & 0x80); rest = pay[H + count * P.size:]
@@ -2306,6 +2365,92 @@ def t2_dedup(work, corpus):
     out = work / "dd_small_out"; shutil.rmtree(out, ignore_errors=True); open_extract(p, out)
     check("vfa2 dedup: solid, 256 KiB chunks, references into the current buffer and earlier chunks round-trip",
           all((out / pth).read_bytes() == dat for pth, dat in files))
+
+# ---------------------------------------------------------------- the creation window (vfa_create.py)
+
+def t_create(work, fmt):
+    import vfa_create as C, vfa2
+    d = pathlib.Path(tempfile.mkdtemp(prefix="create-", dir=work)).resolve(); rnd = random.Random(5)
+    (d / "one/docs/sub").mkdir(parents=True); (d / "two/docs").mkdir(parents=True)
+    (d / "one/docs/a.txt").write_bytes(b"alpha " * 9000); (d / "one/docs/sub/b.bin").write_bytes(rnd.randbytes(70_000))
+    (d / "two/docs/c.txt").write_bytes(b"gamma"); (d / "two/note.txt").write_bytes(b"a note")
+    if fmt == "vfa2" and not vfa2.NATIVE: skip(f"{fmt} creation window", "no C codec"); return
+
+    items = []
+    added = [C.add_path(items, str(d / p)) for p in ("one/docs/sub", "one/docs", "one/docs/a.txt", "two/docs", "two/note.txt", "two/note.txt")]
+    check(f"{fmt} creation: a folder replaces what is inside it, repeats are refused, equal names are told apart",
+          added == [True, True, False, True, True, False] and [n for _, n in items] == ["docs", "docs (2)", "note.txt"], str(items))
+    want = tree(d / "one"); want.update({k.replace("docs/", "docs (2)/", 1): v for k, v in tree(d / "two").items()})
+
+    def run(out, argv, password=None, items=items):
+        job = C.Job(str(out), items, argv, password); evs = []
+        while not evs or evs[-1][0] == "progress": evs += job.poll(); time.sleep(0.01)
+        return evs
+    def extracted(arc, *pw):
+        o = pathlib.Path(tempfile.mkdtemp(prefix="x-", dir=work))
+        return tree(o) if vfa("x", arc, "-o", o, *pw, env={"PW": "pässword"}).returncode == 0 else None
+
+    for level in C.LEVELS:
+        for solid in (False, True):
+            arc = d / f"{level}{solid}.vfa"
+            evs = run(arc, C.create_argv(str(arc), fmt, level, solid, models=True))
+            check(f"{fmt} creation: {level}{', solid' if solid else ''}: names are relative, round-trips",
+                  evs[-1][0] == "done" and evs[-1][1] == 4 and evs[-1][4] == [] and extracted(arc) == want, str(evs[-1]))
+    arc = d / "enc.vfa"; run(arc, C.create_argv(str(arc), fmt, "Normal", encrypt=True), "pässword")
+    check(f"{fmt} creation: encrypted, opens with the password only",
+          extracted(arc, "--password-env", "PW") == want and vfa("t", arc, expect=None).returncode != 0)
+
+    # the archive being replaced is inside a packed folder; then a failing job and a cancelled one leave it alone
+    arc = d / "one/docs/self.vfa"; arc.write_bytes(b"old"); argv = C.create_argv(str(arc), fmt, "Normal")
+    evs = run(arc, argv)
+    check(f"{fmt} creation: an archive inside the packed folder is left out, with a warning",
+          evs[-1][0] == "done" and len(evs[-1][4]) == 1 and extracted(arc) == want, str(evs[-1]))
+    before = arc.read_bytes()
+    evs = run(arc, argv, items=items + [(str(d / "missing"), "missing")])
+    check(f"{fmt} creation: a job that fails says why and keeps the old archive",
+          evs[-1][0] == "error" and "missing" in evs[-1][1] and arc.read_bytes() == before, str(evs[-1]))
+    (d / "big.bin").write_bytes(rnd.randbytes(1 << 20) * 64)
+    job = C.Job(str(arc), [(str(d / "big.bin"), "big.bin")], C.create_argv(str(arc), fmt, "Maximum")); part = pathlib.Path(job.part)
+    while not part.exists() and job.proc.is_alive(): time.sleep(0.01)
+    started = part.exists(); job.cancel()
+    check(f"{fmt} creation: cancelling stops the process, removes the partial file and keeps the old archive",
+          started and not job.proc.is_alive() and arc.read_bytes() == before and not list(arc.parent.glob("*.part")))
+
+    # the window itself
+    try: import tkinter as tk; root = tk.Tk()
+    except Exception as e: skip(f"{fmt} creation window", f"no display: {e}"); return
+    import vfa_viewer
+    boxes = []; old = C.messagebox
+    class Boxes:
+        def __getattr__(self, kind): return lambda title, text, **kw: boxes.append((kind, text)) or True
+    C.messagebox = Boxes()
+    try:
+        app = vfa_viewer.Viewer(root); w = app.on_new([str(d / "one/docs"), str(d / "two/docs")])
+        def until(cond, limit=60):
+            end = time.time() + limit
+            while not cond() and time.time() < end: root.update(); time.sleep(0.01)
+            return cond()
+        check(f"{fmt} window: lists the items and suggests a name", until(lambda: all(w.sizes.values())) and
+              [w.tree.item(i, "text") for i in w.tree.get_children()] == ["docs", "docs (2)"] and w.output.get() == str(d / "one/docs.vfa"))
+        w.fmt.set(fmt); w.encrypt.set(True); w.pw.set("pässword"); w.pw2.set("other"); w._refresh(); w.b_go.invoke()
+        check(f"{fmt} window: different passwords are refused", w.job is None and boxes and "not the same" in boxes[-1][1])
+        if os.name != "nt":                                  # links to a chosen file, and to its folder
+            src = d / "two/note.txt"; (d / "alias.vfa").symlink_to(src); (d / "alias_dir").symlink_to(d / "two")
+            keep = w.output.get(), w.items; w.items = [(str(src), "note.txt")]; refused = []
+            for out in (src, d / "alias.vfa", d / "alias_dir/note.txt"):
+                w.output.set(str(out)); w.b_go.invoke(); refused.append(w.job is None and "cannot replace" in boxes[-1][1])
+            check(f"{fmt} window: an output that leads to a chosen file is refused", all(refused) and src.read_bytes() == b"a note", str(refused))
+            w.output.set(keep[0]); w.items = keep[1]
+        w.pw2.set("pässword"); w.b_go.invoke()
+        ok = until(lambda: w.made)
+        check(f"{fmt} window: creates the archive", ok and w.status.get().startswith("Created docs.vfa"), f"{w.status.get()} {boxes}")
+        made = w.made; w.solid.set(True); again = str(w.b_go["text"]); w.made = made; w._refresh()
+        check(f"{fmt} window: changing an option afterwards offers Create again", again == "Create" and str(w.b_go["text"]) == "Open archive")
+        w.b_go.invoke()
+        check(f"{fmt} window: Open archive shows it in the viewer without asking for the password again",
+              not w.winfo_exists() and len(app.tree.get_children()) == len(app.archive.entries) > 4)
+        app.archive._c.close()
+    finally: C.messagebox = old; root.destroy()
 
 # ---------------------------------------------------------------- main
 
@@ -2876,7 +3021,7 @@ def main():
     ap.add_argument("--fuzz", type=int, default=None); ap.add_argument("--only"); ap.add_argument("--keep", action="store_true")
     a = ap.parse_args()
     groups = set(a.only.split(",")) if a.only else {"roundtrip", "sample", "encrypt", "append", "ra", "refuse", "paths",
-                                                     "fuzz", "determinism", "sfx", "signed", "codec", "native", "lz", "cm", "stl", "obj", "3mf", "ply", "fbx", "glb", "dedup"}
+                                                     "fuzz", "determinism", "sfx", "signed", "codec", "native", "lz", "cm", "stl", "obj", "3mf", "ply", "fbx", "glb", "dedup", "create"}
     if a.big: groups.add("big")
     n = a.fuzz if a.fuzz is not None else (150 if a.quick else 600)
     work = pathlib.Path(tempfile.mkdtemp(prefix="vfa-test-"))
@@ -2887,7 +3032,7 @@ def main():
                  ("ra", lambda c: t_random_access(work)), ("refuse", lambda c: t_refuse(work)), ("paths", lambda c: t_paths(work)),
                  ("determinism", lambda c: t_determinism(work, c)), ("sfx", lambda c: t_sfx(work, c)),
                  ("signed", lambda c: t_signed(work, c, "vfa1")), ("fuzz", lambda c: t_fuzz(work, n, a.quick)),
-                 ("big", lambda c: t_big(work, "vfa1"))],
+                 ("create", lambda c: t_create(work, "vfa1")), ("big", lambda c: t_big(work, "vfa1"))],
         "vfa2": [("roundtrip", lambda c: t2_roundtrip(work, c)), ("sample", lambda c: t2_sample(work)),
                  ("encrypt", lambda c: t2_encrypt(work, c)), ("append", lambda c: t2_append(work, c)),
                  ("ra", lambda c: t2_random_access(work)),
@@ -2898,7 +3043,7 @@ def main():
                  ("cm", lambda c: t2_cm(work, c, a.quick)),
                  ("stl", lambda c: t2_stl(work, a.quick)), ("obj", lambda c: t2_obj(work, a.quick)), ("3mf", lambda c: t2_3mf(work, a.quick)), ("ply", lambda c: t2_ply(work, a.quick)), ("fbx", lambda c: t2_fbx(work, a.quick)), ("glb", lambda c: t2_glb(work, a.quick)),
                  ("dedup", lambda c: t2_dedup(work, c)), ("fuzz", lambda c: t2_fuzz(work, n, a.quick)),
-                 ("big", lambda c: t_big(work, "vfa2"))],
+                 ("create", lambda c: t_create(work, "vfa2")), ("big", lambda c: t_big(work, "vfa2"))],
     }
     try:
         corpus = make_corpus(work / "corpus")

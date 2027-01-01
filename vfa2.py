@@ -711,18 +711,23 @@ def _mf_split(raw):
         with zipfile.ZipFile(io.BytesIO(raw)) as z: members = sorted(z.infolist(), key=lambda m: m.header_offset)
     except Exception: return None                         # the zipfile module raises all sorts on damaged files
     parts = []; streams = (bytearray(), bytearray()); mv = memoryview(raw); done = 0; room = mf_text_limit(len(raw)) - len(raw)
+    tried = 0; work = 2 * mf_text_limit(len(raw))         # a ZIP can list one stream a thousand times: look at no byte twice,
+                                                          # and do not unpack without end what is then not used
 
     def plain(end):
         nonlocal done
         if end > done: parts.append((0, end - done, end - done)); streams[0].extend(mv[done:end]); done = end
     for m in members:
         a = m.header_offset
-        if m.compress_type != zipfile.ZIP_DEFLATED or m.flag_bits & 1 or m.compress_size < MF_MIN_PART or a < done or a + 30 > len(raw): continue
+        if m.compress_type != zipfile.ZIP_DEFLATED or m.flag_bits & 1 or m.compress_size < MF_MIN_PART or a < tried or a + 30 > len(raw): continue
         a += 30 + sum(struct.unpack_from("<HH", raw, a + 26)); b = a + m.compress_size
         if b > len(raw): continue
+        if work <= 0: break
+        tried = b
         d = zlib.decompressobj(-15)
         try: text = d.decompress(mv[a:b], max(1, room))
         except zlib.error: continue
+        work -= len(text)
         if not text or not d.eof or d.unused_data or len(text) > room: continue
         how = _native.deflate_find(text, mv[a:b])
         if not how: continue

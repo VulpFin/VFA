@@ -976,6 +976,7 @@ class _ObjTpl:
         if not c: return
         N = marks[0]; m = bytes((N,)); self.rel = N == 2
         if len(set(marks)) > 1 or len(s) < 4 or c > 765 or (self.rel and s[0] not in b"fl"): _bad()
+        if s[:1] == b"v" and m + m in s[2:]: _bad()
         if syntax:
             t = s.lstrip(b" \t\r\n"); self.type = _ROWV if t[:8] == b"<vertex " and len(t) > 8 else _ROWF if t[:10] == b"<triangle " and len(t) > 10 else _LIT
             self.nn = self.nc = 3; self.k = 1
@@ -1075,6 +1076,9 @@ class _OBJ:
         n = self.num(41, kind, 0, 0); hm = _hm; cx = self.cx
         if n < 1 or (kind and n > 64) or n > 2 * self.n - self.ntxt: _bad()
         self.ntxt += n; b1 = b2 = b3 = 0; out = bytearray()
+        if kind:                                 # the template has paid for one character
+            self.room -= n - 1
+            if self.room < 0: _bad()
         for i in range(n):
             node = 1; ii = min(i, 255)
             for k in range(8):
@@ -1086,7 +1090,7 @@ class _OBJ:
 
     # ---- lines
     def lines(self):
-        hm = _hm; cx = self.cx; s1 = {}; s2 = {}; a = b = c = h = 0; room = self.n; tpl = self.tpl
+        hm = _hm; cx = self.cx; s1 = {}; s2 = {}; a = b = c = h = 0; self.room = self.n; tpl = self.tpl
         for _ in range(self.nrec):
             k1 = hm(a, b) >> 16; k2 = hm(hm(a, b), c) >> 16; g2 = s2.get(k2, 0); g1 = s1.get(k1, 0)
             cx[0] = hm(60, h & 255); cx[1] = hm(61, hm(a, g2)); cx[2] = hm(62, k2); cx[3] = hm(63, hm(k2, h & 15))
@@ -1098,12 +1102,13 @@ class _OBJ:
                 t = self.num(40, min(a, 63), 0, 0)
                 if not 0 <= t <= len(tpl): _bad()
                 if t == len(tpl):
+                    if t >= self.n // 3 + 65792: _bad()      # more than there can be different ones
                     T = _ObjTpl(self.text(0), self.syntax)
                     if (T.type == _ROWV and T.nn != 3 + self.g[3].nc) or (T.type == _ROWT and T.nn != self.g[1].nc): _bad()
                     tpl.append(T)
             if t >= len(tpl): _bad()
-            T = tpl[t]; room -= len(T.s)
-            if room < 0: _bad()
+            T = tpl[t]; self.room -= len(T.s)
+            if self.room < 0: _bad()
             self.rec.append(T)
             if T.type >= _ROWF: self.nf += T.nn
             elif T.type != _LIT: self.g[T.type - _ROWV].n += 1

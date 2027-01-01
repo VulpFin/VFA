@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Tiny VFA Viewer / Extractor (Tkinter)
-# Features: open .vfa, prompt password if encrypted, list entries, test, extract selected/all.
+# Features: create a .vfa (vfa_create.py), open .vfa, prompt password if encrypted, list entries, test, extract selected/all.
 # Requires: cryptography, zstandard, brotli (depending on methods used in your archives)
 
 import os, io, sys, struct, time, json, stat, hashlib
@@ -66,6 +66,7 @@ class Viewer(ttk.Frame if ttk else object):
     def create_widgets(self):
         # Toolbar
         tb = ttk.Frame(self); tb.pack(side="top", fill="x")
+        ttk.Button(tb, text="New", command=self.on_new).pack(side="left", padx=4, pady=4)
         ttk.Button(tb, text="Open", command=self.on_open).pack(side="left", padx=4, pady=4)
         ttk.Button(tb, text="Test", command=self.on_test, state="disabled").pack(side="left", padx=4)
         ttk.Button(tb, text="Extract Selected", command=self.on_extract_sel, state="disabled").pack(side="left", padx=4)
@@ -76,7 +77,7 @@ class Viewer(ttk.Frame if ttk else object):
         e.bind("<KeyRelease>", lambda ev: self.apply_filter())
 
         # Info
-        self.info = tk.StringVar(value="Open a .vfa to view contents.")
+        self.info = tk.StringVar(value="Open a .vfa to view its contents, or make a new one.")
         ttk.Label(self, textvariable=self.info, anchor="w").pack(side="top", fill="x", padx=8)
 
         # Table
@@ -93,9 +94,9 @@ class Viewer(ttk.Frame if ttk else object):
         sb.pack(side="bottom", fill="x")
 
         # save buttons for enabling/disabling
-        self.btn_test = self.children[self.children_keys()[0]].winfo_children()[1]
-        self.btn_ex_sel = self.children[self.children_keys()[0]].winfo_children()[2]
-        self.btn_ex_all = self.children[self.children_keys()[0]].winfo_children()[3]
+        self.btn_test = self.children[self.children_keys()[0]].winfo_children()[2]
+        self.btn_ex_sel = self.children[self.children_keys()[0]].winfo_children()[3]
+        self.btn_ex_all = self.children[self.children_keys()[0]].winfo_children()[4]
 
     def children_keys(self):
         return list(self.children.keys())
@@ -103,19 +104,25 @@ class Viewer(ttk.Frame if ttk else object):
     def on_open(self):
         path = filedialog.askopenfilename(title="Open VFA", filetypes=[("VFA archives","*.vfa"),("All files","*.*")])
         if not path: return
+        self.load(path)
+
+    def on_new(self, paths=()):
+        from vfa_create import CreateWindow
+        return CreateWindow(self.winfo_toplevel(), paths, on_open=self.load)
+
+    def load(self, path, password=None):
+        """Show an archive, asking for its password unless it is given."""
         arc = VFAArchive(path)
-        password=None
         try:
-            arc.open(password=None)
-        except Exception as e:
-            # If encrypted, prompt
-            if "Password required" in str(e):
+            try: arc.open(password=password)
+            except RuntimeError as e:
+                if "Password required" not in str(e): raise
                 pw = self.prompt_password()
                 if pw is None: return
                 arc.open(password=pw)
-            else:
-                messagebox.showerror("Error", f"Failed to open archive:\n{e}")
-                return
+        except Exception as e:
+            messagebox.showerror("Error", f"Failed to open archive:\n{e}")
+            return
         self.archive = arc
         self.populate_table()
         total_files = sum(1 for e in arc.entries if e["entry_type"]==0)
@@ -235,42 +242,13 @@ def main():
     root.geometry("900x520")
     app = Viewer(root)
 
-    # NEW: open file passed on CLI (e.g., when launched via file association)
-    if len(sys.argv) > 1:
-        candidate = sys.argv[1]
-        if os.path.isfile(candidate):
-            try:
-                arc = VFAArchive(candidate)
-                try:
-                    arc.open(password=None)
-                except Exception as e:
-                    if "Password required" in str(e):
-                        pw = app.prompt_password()
-                        if pw is None:
-                            # user cancelled – just show the window idle
-                            root.mainloop(); return
-                        arc.open(password=pw)
-                    else:
-                        tk.messagebox.showerror("Error", f"Failed to open archive:\n{e}")
-                        root.mainloop(); return
-                app.archive = arc
-                app.populate_table()
-                total_files = sum(1 for e in arc.entries if e["entry_type"]==0)
-                total_bytes = sum(e["size"] for e in arc.entries if e["entry_type"]==0)
-                app.info.set(
-                    f"Archive: {os.path.basename(candidate)} | "
-                    f"{arc.describe()} | "
-                    f"solid={arc.solid} | enc={arc.encrypted} | "
-                    f"files={total_files} | size={app.hbytes(total_bytes)}"
-                )
-                app.btn_test.config(state="normal")
-                app.btn_ex_all.config(state="normal")
-                app.btn_ex_sel.config(state="normal")
-                app.status.set("Ready.")
-            except Exception as e:
-                tk.messagebox.showerror("Error", f"Failed to open {candidate}:\n{e}")
+    if sys.argv[1:2] == ["--create"]:                    # vfa-viewer --create [files and folders]
+        app.on_new(sys.argv[2:])
+    elif len(sys.argv) > 1 and os.path.isfile(sys.argv[1]):   # e.g. launched via file association
+        app.load(sys.argv[1])
 
     root.mainloop()
 
 if __name__=="__main__":
+    import multiprocessing; multiprocessing.freeze_support()   # the creation window packs in a child process
     main()

@@ -30,7 +30,8 @@ This roadmap tracks the progress of the **Vulpfin File Archive (VFA)** project â
 - [x] Multithreaded extraction (parallel block decode)
 - [ ] Streaming mode (stdin/stdout support)
 - [ ] File preview (`cat`/`dump` a single file without full extraction)
-- [ ] GUI frontend (drag & drop interface)
+- [x] GUI to create archives (New in the viewer)
+- [ ] Drag & drop in the GUI
 - [ ] Built-in SFX creator (no manual `copy /b` step)
 - [ ] Cloud storage integration (S3, WebDAV, etc.)
 - [ ] Incremental archive updates (add/replace files without re-packing solid streams)
@@ -50,5 +51,5 @@ This roadmap tracks the progress of the **Vulpfin File Archive (VFA)** project â
 ### Notes
 - VFA is already comparable to tools like **7-Zip** and **RAR**, with modern encryption and solid archiving.  
 - Short-term focus: polish the **debug logging**, **per-file checksums**, and **parallel extraction**.  
-- Mid-term: add **GUI** and **recovery records**.  
+- Mid-term: add **recovery records**.  
 - Long-term: experiment with **deduplication** and **new codecs**.

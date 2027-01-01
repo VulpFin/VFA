@@ -70,6 +70,10 @@ vfa a data.vfa ./more
 # Which version is this?
 vfa --version
 
+# The viewer, which also has a window to create archives (the New button)
+vfa-viewer                              # from source: python vfa_viewer.py
+vfa-viewer --create ./data ./notes.txt  # straight to that window, with these in the list
+
 # Build executables for your platform.
 
 # Windows (PowerShell)
@@ -81,6 +85,8 @@ python build.py --name-suffix _beta --noconsole-sfx
 python3 build.py
 python3 build.py --debug --name-suffix _beta
 ```
+
+![The window that creates an archive: choosing options, and packing](Images/create-window.png)
 
 ### Releases (all platforms, all Python versions)
 
@@ -145,10 +151,10 @@ contains a PyInstaller program. It appends a copy of the stub's PyInstaller cook
 - Optional sparse file handling
 - Cross-platform (Windows, Linux, macOS)
 - Parallel compression and extraction (`--threads`, automatic by default)
-- Viewer to browse archive contents (`vfa_viewer`)
+- Viewer to browse, test, extract and create archives (`vfa_viewer`)
 
 ## Planned / Future Features
-- Graphical user interface (GUI) for creating/extracting archives
+- Drag and drop in the viewer, and adding to an existing archive from it
 - Built-in SFX creator (no need to manually append stub + archive)
 - Recovery records / error correction
 - Integration with cloud storage backends (e.g. S3, WebDAV)
