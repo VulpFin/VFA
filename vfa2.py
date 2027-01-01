@@ -30,7 +30,7 @@ reference vulp_ref.py (slow, same results). The writer picks a filter per chunk 
 sample and records why in the index (ROUTING record). Standard library only otherwise, plus 'cryptography' for
 encrypted archives (exactly what VFA1 needs).
 """
-import collections, hashlib, io, json, os, struct, threading, zlib
+import collections, hashlib, io, json, os, shutil, struct, threading, time, zlib
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
@@ -674,7 +674,7 @@ class Writer2:
                  header_extra: bytes = b"", min_reader: int = 1, required_extra: int = 0, cdc: bool = False,
                  progress: Optional[Callable[[int], None]] = None, executor=None, max_pending: int = 1,
                  base: "Optional[Archive2]" = None, stl: bool = False, obj: bool = False,
-                 mf: bool = False):
+                 mf: bool = False, salt: Optional[bytes] = None):
         """coder: 0 stored, 1 vulp-tans. filt: a filter id, an (id, params) tuple, or None = choose per chunk
         (classify(); needs a real coder). A chunk the coder cannot shrink is stored instead.
         header_extra / min_reader / required_extra exist so tests can write what a future VFA would.
@@ -684,7 +684,8 @@ class Writer2:
         stl: put binary STL files into chunks of their own, coded with vulp-stl where that is smaller (coder must be
         vulp-lz or vulp-cm, which code the rest).
         obj: the same for OBJ files with vulp-obj.
-        mf: the same for 3MF files with vulp-3mf."""
+        mf: the same for 3MF files with vulp-3mf.
+        salt: the key derivation salt, for CheckpointWriter only; random by default, and it has to be."""
         if obj and coder not in (CODER_LZ, CODER_CM): raise ValueError("obj needs coder vulp-lz or vulp-cm")
         if mf and coder not in (CODER_LZ, CODER_CM): raise ValueError("mf needs coder vulp-lz or vulp-cm")
         if stl and coder not in (CODER_LZ, CODER_CM): raise ValueError("stl needs coder vulp-lz or vulp-cm")
@@ -730,9 +731,10 @@ class Writer2:
         if base is not None:
             self._resume(base)
             return
-        req = 0; kdf_id = aead = kp = kt = km = 0; salt = b"\0" * 16
-        if password is not None:
-            req |= RF_ENCRYPTED; aead = AEAD_AESGCM; salt = os.urandom(16)
+        req = 0; kdf_id = aead = kp = kt = km = 0
+        if password is None: salt = b"\0" * 16
+        else:
+            req |= RF_ENCRYPTED; aead = AEAD_AESGCM; salt = salt or os.urandom(16)
             if use_scrypt or not vx.HAVE_ARGON2: kdf_id, kt, km, kp = KDF_SCRYPT, 1 << 15, 8, 1
             else: kdf_id, (kt, km, kp) = KDF_ARGON2ID, kdf
             self.data_key, self.index_key = _derive_keys(password, kdf_id, kt, km, kp, salt)
@@ -1073,6 +1075,247 @@ class Writer2:
         self.f.write(body + struct.pack("<I", crc32(body)) + END_MAGIC)
         self.pos += FOOTER_SIZE; self.closed = True
         _trace(f"Writer2.close: wrote index={len(raw)} bytes archive={self.pos} bytes")
+
+# ---------------------------------------------------------------- checkpoint and restart (VFA2.md, "Checkpoint and restart")
+
+CP_STORE, CP_LOG, CP_NEW = ".checkpoint", ".checkpoint-log", ".checkpoint-new"     # added to the archive's name
+CP_MAGIC = b"VFA2CKP1"
+CP_REC = struct.Struct("<II")                # record length, CRC32
+CP_SYNC = 30                                 # seconds between flushes to the disk itself (for power cuts)
+CP_OPTIONS = {"coder": "--method", "filt": "--filter", "level": "--level", "chunk_size": "--chunk-exp", "solid": "--solid",
+              "dedup": "--no-dedup", "cdc": "--no-dedup", "stl": "--stl", "obj": "--obj", "mf": "--3mf"}
+
+def _lock_file(f) -> bool:
+    """Take a lock on f that ends with this process; False if another process has it."""
+    try:
+        if os.name == "nt":
+            import msvcrt
+            pos = f.tell(); f.seek(1 << 30)                 # Windows locks are mandatory: lock a byte nobody reads
+            try: msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            finally: f.seek(pos)
+        else:
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except (BlockingIOError, PermissionError): return False
+    except OSError: return True                             # a file system without locks: better no lock than no archive
+
+class CheckpointWriter(Writer2):
+    """Writer2 that can go on after an interruption. Finished chunks are kept in OUT.checkpoint, and OUT.checkpoint-log
+    says what each of them holds. Given the same input again, it goes through all of it as if for the first time, but
+    takes every chunk whose exact bytes it has from there instead of compressing them. So nothing is assumed about the
+    input: a file that changed in between simply gives chunks that are not there yet.
+
+        w = CheckpointWriter("out.vfa", ...the options of Writer2...); w.add_file(...); w.close(); w.commit()
+
+    OUT itself is only touched by commit(). release() lets go of the files and keeps them for the next time."""
+    def __init__(self, out: str, *, password: Optional[bytes] = None, **kw):
+        if kw.get("base") is not None: raise ValueError("a checkpoint cannot append")
+        self.out = out; self.store = self.log = None
+        self.saved: Dict[str, collections.deque] = {}       # SHA-256 of a chunk's original bytes -> its records
+        self.frames: List[Tuple[int, int]] = []             # where each chunk's frame is in the store: offset, length
+        self.shas: Dict[int, str] = {}                      # chunk index -> SHA-256 of its original bytes
+        self.n_saved = self.reused = self.reused_bytes = self.damaged = 0
+        self.store_end = 0; self.seq = 0; self.frame_hash = None; self.key = None; self.copied = False; self.synced = time.monotonic()
+        try: self._open(password, kw)
+        except BaseException: self.release(); raise
+
+    @staticmethod
+    def _open_private(path, flags=0):
+        """Open or create a file that only its owner can read: whoever may not read the archive may not read its parts."""
+        return os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT | flags | getattr(os, "O_BINARY", 0), 0o600), "r+b")
+
+    def _open(self, password, kw):
+        opened = self._open_private; self.log = opened(self.out + CP_LOG)
+        mine = _lock_file(self.log)
+        try: mine = mine and os.path.samestat(os.stat(self.out + CP_LOG), os.fstat(self.log.fileno()))
+        except FileNotFoundError: mine = False              # the other process finished just now and deleted it
+        if not mine: raise VFAError(f"Another process is creating {self.out} at this moment.")
+        self.store = opened(self.out + CP_STORE)
+        head = self.store.read(HEADER_SIZE); log = self.log.read()
+        if log[:len(CP_MAGIC)] != CP_MAGIC[:len(log)]: raise VFAError(f"{self.out + CP_LOG} is not a VFA checkpoint; move it away first.")
+        if head[:4] != MAGIC[:len(head)]: raise VFAError(f"{self.out + CP_STORE} is not a VFA checkpoint; move it away first.")
+        bodies = self._records(log); going_on = len(head) == HEADER_SIZE and bool(bodies); salt = None
+        # without a log, a store holds no more than a header
+        if not log and os.fstat(self.store.fileno()).st_size > HEADER_SIZE:
+            raise VFAError(f"{self.out + CP_STORE} has no {CP_LOG} file with it, so it cannot be continued; move it away first.")
+        stale = os.path.lexists(self.out + CP_NEW); foreign = f"{self.out + CP_NEW} does not belong to this checkpoint; move it away first."
+        if stale and not going_on: raise VFAError(foreign)
+        again = f"Use the same options again, or delete {self.out + CP_STORE} and {self.out + CP_LOG} to start over."
+        if going_on:
+            encrypted = bool(HDR.unpack(head[:HDR.size])[4] & RF_ENCRYPTED)
+            if encrypted != (password is not None):
+                raise VFAError(f"The interrupted archive was started {'with' if encrypted else 'without'} a password. {again}")
+            if encrypted: salt = HDR.unpack(head[:HDR.size])[12]
+        header = []; self._out = header.append              # the header goes to the store below, if it is not there yet
+        try: super().__init__(self.store, password=password, salt=salt, **kw)
+        finally: del self._out
+        header = header[0]
+        if going_on and header != head:
+            raise VFAError(f"The interrupted archive was started by another version of VFA or with other --kdf options. {again}")
+        if self.index_key is not None:                      # the log is encrypted too: it says what the chunks hold
+            from cryptography.hazmat.primitives import hashes
+            from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+            self.key = HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=b"VFA2 checkpoint v1").derive(self.index_key)
+        filt = None if self.filt is None else [self.filt[0], bytes(self.filt[1]).hex()]
+        settings = {"api": NATIVE_API, **{k: filt if k == "filt" else getattr(self, "cs" if k == "chunk_size" else k) for k in CP_OPTIONS}}
+        self.hasher.update(header); self.pos = self.store_end = len(header)
+        if not going_on:
+            self.store.seek(0); self.store.truncate(); self.store.write(header); self._sync(self.store)
+            self.log.seek(0); self.log.truncate(); self.log.write(CP_MAGIC); self._record(settings); self._sync(self.log)
+            return
+        before = self._unpack(bodies[0], 0)
+        if before is None: raise VFAError("Wrong password for the interrupted archive, or its checkpoint is damaged. "
+                                          f"(To start over, delete {self.out + CP_STORE} and {self.out + CP_LOG}.)", code=5)
+        other = sorted({CP_OPTIONS.get(k, "the VFA version") for k in settings if before.get(k) != settings[k]})
+        if other: raise VFAError(f"The interrupted archive was started with other options ({', '.join(other)}). {again}")
+        size = self.store.seek(0, os.SEEK_END); good = len(CP_MAGIC) + CP_REC.size + len(bodies[0]); self.seq = 1
+        for body in bodies[1:]:
+            r = self._unpack(body, self.seq)
+            if r is None: break
+            good += CP_REC.size + len(body); self.seq += 1
+            if "copy" in r: self.copied = True; continue
+            if r["off"] + r["len"] > size: continue         # a power cut: the log reached the disk, the chunk did not
+            self.saved.setdefault(r["raw"], collections.deque()).append(r)
+            self.store_end = max(self.store_end, r["off"] + r["len"]); self.n_saved += 1
+        if stale:
+            if not self.copied: raise VFAError(foreign)
+            os.remove(self.out + CP_NEW)                    # a copy that was not finished
+        self.log.seek(good); self.log.truncate(); self.store.seek(self.store_end); self.store.truncate()
+        _trace(f"CheckpointWriter: {self.n_saved} chunks saved, {self.store_end} bytes")
+
+    # -- the log: magic, then records: length, CRC32, JSON (encrypted archives: nonce, AES-GCM of it) --
+    @staticmethod
+    def _records(log: bytes) -> List[bytes]:
+        """The bodies of the intact records; the first torn one ends the log."""
+        out = []; pos = len(CP_MAGIC)
+        while pos + CP_REC.size <= len(log):
+            n, crc = CP_REC.unpack_from(log, pos); pos += CP_REC.size; body = log[pos:pos + n]; pos += n
+            if not n or len(body) < n or crc32(body) != crc: break
+            out.append(body)
+        return out
+
+    def _unpack(self, body: bytes, seq: int) -> Optional[dict]:
+        if self.key is not None:
+            try: body = _aesgcm(self.key).decrypt(body[:NONCE_LEN], body[NONCE_LEN:], struct.pack("<Q", seq))
+            except Exception: return None
+        return json.loads(body.decode("utf-8"))
+
+    def _record(self, doc: dict):
+        body = json.dumps(doc, separators=(",", ":")).encode("utf-8")
+        if self.key is not None:
+            nonce = os.urandom(NONCE_LEN); body = nonce + _aesgcm(self.key).encrypt(nonce, body, struct.pack("<Q", self.seq))
+        self.log.write(CP_REC.pack(len(body), crc32(body)) + body); self.log.flush(); self.seq += 1
+
+    @staticmethod
+    def _sync(f):
+        f.flush(); os.fsync(f.fileno())
+
+    # -- chunks --
+    def _out(self, b):
+        super()._out(b); self.store_end += len(b)
+        if self.frame_hash is not None: self.frame_hash.update(b)
+
+    def _chunk(self, raw, mesh=None) -> int:
+        h = hashlib.sha256(raw); idx = None
+        if not (self.dedup and h.digest() in self.by_hash): idx = self._from_store(raw, h.hexdigest())
+        if idx is None:
+            self.shas[len(self.chunks)] = h.hexdigest()
+            return super()._chunk(raw, mesh)
+        if self.dedup: self.by_hash[h.digest()] = idx
+        return idx
+
+    def _from_store(self, raw, sha) -> Optional[int]:
+        """Take raw's finished frame from the store, if it is there and intact: the new chunk's index. Each frame is
+        taken once, so an encrypted archive never shows that two chunks are equal."""
+        recs = self.saved.get(sha)
+        while recs:
+            r = recs.popleft()
+            while self.pending_chunks: self._drain_one()    # the archive's chunks stay in order
+            self.store.seek(r["off"]); frame = self.store.read(r["len"]); self.store.seek(self.store_end)
+            if hashlib.sha256(frame).hexdigest() != r["sha"]: self.damaged += 1; continue
+            _, coder, filt, _, _, _, raw_size, _, raw_crc = FRAME.unpack(frame[:FRAME.size]); idx = len(self.chunks)
+            self.chunks.append((self.pos, raw_size, raw_crc, coder, filt)); self.frames.append((r["off"], r["len"]))
+            self.hasher.update(frame); self.pos += len(frame); self.reused += 1; self.reused_bytes += raw_size
+            if r["info"] is not None: self.routing.append({**r["info"], "chunk": idx})
+            return idx
+        return None
+
+    def _write_encoded(self, idx, raw, raw_crc, result):
+        off = self.store_end; self.frame_hash = hashlib.sha256()
+        super()._write_encoded(idx, raw, raw_crc, result)
+        sha = self.frame_hash.hexdigest(); self.frame_hash = None
+        self.frames.append((off, self.store_end - off)); self.store.flush()
+        self._record({"raw": self.shas.pop(idx), "off": off, "len": self.store_end - off, "sha": sha,
+                      "info": self.routing[-1] if result[5] is not None else None})
+        if time.monotonic() - self.synced > CP_SYNC:
+            self._sync(self.store); self._sync(self.log); self.synced = time.monotonic()
+
+    # -- the end --
+    def close(self, records=()):
+        """Finish the archive, still under its temporary name."""
+        if self.closed: return
+        self._flush()
+        while self.pending_chunks: self._drain_one()
+        for (off, _, _, _, _), (at, _) in zip(self.chunks, self.frames):
+            if off != at: self._rewrite(); break
+        else: self.store.seek(self.pos); self.store.truncate()       # as if it had never been interrupted
+        super().close(records)
+
+    def _copy(self, parts, size):
+        """Go on in a new file, which starts with these parts (offset, length) of the store; size: what it will need."""
+        folder = os.path.dirname(os.path.abspath(self.out)); free = shutil.disk_usage(folder).free
+        if free < size: raise VFAError(f"Not enough free space in {folder}: the archive has to be copied once ({size} bytes needed, {free} free). "
+                                       "The checkpoint is kept.")
+        if not self.copied: self._record({"copy": 1}); self._sync(self.log); self.copied = True      # whose file it is, if we are killed
+        self.f = self._open_private(self.out + CP_NEW, os.O_EXCL); h = hashlib.sha256()
+        for off, n in parts:
+            self.store.seek(off)
+            while n:
+                b = self.store.read(min(n, 1 << 22))
+                if not b: break
+                self.f.write(b); h.update(b); n -= len(b)
+        return h.digest()
+
+    def _rewrite(self):
+        """The store holds chunks that are not needed any more, or not in order: copy the right ones to a new file."""
+        if self._copy([(0, self.header_size), *self.frames], self.pos) != self.hasher.digest():
+            raise VFAError("The checkpoint changed while it was being used.")
+
+    def detach(self, percent=0):
+        """After close(): have the finished archive in a file of its own, f, which may be changed before commit() (by
+        recovery data of that percentage, say) without putting the checkpoint at risk."""
+        if self.f is self.store: self.store.flush(); self._copy([(0, self.pos)], self.pos + self.pos * percent // 100)
+
+    def commit(self):
+        """Put the finished archive in its place, in one step, and remove the checkpoint."""
+        made = self.out + (CP_NEW if self.f is not self.store else CP_STORE)
+        try: old = os.stat(self.out)
+        except FileNotFoundError: old = None
+        if old is not None:                                 # as if it had been written over
+            if os.name != "nt":
+                try: os.chown(made, old.st_uid, old.st_gid)
+                except OSError: pass
+            shutil.copymode(self.out, made)
+        elif os.name != "nt": mask = os.umask(0o077); os.umask(mask); os.chmod(made, 0o666 & ~mask)
+        self._sync(self.f); self.f.close(); self.store.close()      # Windows cannot rename an open file
+        os.replace(made, self.out)
+        if made != self.out + CP_STORE: os.remove(self.out + CP_STORE)
+        # the log last, and while it is locked: once it is free, it may be another process's log
+        if os.name != "nt": os.remove(self.out + CP_LOG); self.log.close(); return
+        self.log.close()                                    # Windows deletes no open file, so not one in use by another process either
+        try: os.remove(self.out + CP_LOG)
+        except OSError: pass
+
+    def release(self):
+        f = getattr(self, "f", None); new = f is not None and f is not self.store
+        for x in (f, self.store):
+            try: x.close()
+            except (OSError, AttributeError): pass
+        if new:
+            try: os.remove(self.out + CP_NEW)
+            except OSError: pass
+        if self.log is not None: self.log.close()           # last: it holds the lock
 
 # ---------------------------------------------------------------- reader
 
