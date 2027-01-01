@@ -714,6 +714,41 @@ What `vfa a` (`Writer2(base=...)`) does:
 - Refused: SFX/SFI and signed executables (append to the plain `.vfa` and pack again), and additions that would make
   the archive unextractable (unsafe paths, or a path that is both a file and a directory).
 
+## Checkpoint and restart
+
+`vfa c NAME.vfa ... --checkpoint` (`CheckpointWriter`) keeps finished chunks while it packs. If it is killed, the same command
+continues. The format does not change: an interrupted and continued archive is the same, byte for byte, as one made in one go
+(encrypted ones differ in their random salt and nonces, as always).
+
+Two files, readable only by their owner, stand next to the archive until it is finished. `NAME.vfa` itself appears, or is replaced, in one step at the end.
+
+- `NAME.vfa.checkpoint`: the header, then chunk frames exactly as they go into the archive.
+- `NAME.vfa.checkpoint-log`: `VFA2CKP1`, then records `u32 length, u32 CRC32, body`. The first body holds the compression options,
+  each later one a chunk: the SHA-256 of its original bytes, the place, length and SHA-256 of its frame, and its ROUTING entry.
+
+**How it continues.** All input is read again from the start and cut into chunks as if for the first time. A chunk whose original
+bytes have a record is taken from the checkpoint; any other is compressed. Nothing is decided by file names, sizes or times, so:
+
+- The archive holds the files as they are when the pack is *continued*. Changed, added and removed files need no special care.
+  With `--solid`, a changed length shifts the chunks after it, and those are compressed again.
+- If all input is unchanged, the checkpoint simply grows into the archive. Otherwise the chunks still needed are copied into a new file
+  (`NAME.vfa.checkpoint-new`) at the end, which needs free space for a second copy. The log says so before that file is made.
+- With `--recovery`, the finished archive is always copied to that file first: the packets go in front of the archive, and moving it
+  inside the checkpoint would lose the saved chunks if that were interrupted.
+- Continuing costs reading and hashing what was done already, not compressing it. A chunk that was not finished is lost: up to one per
+  thread.
+
+**What is checked.** A frame is used only if its SHA-256 is right; otherwise the chunk is made again. A torn end of the log is cut
+off. Both files are flushed to the disk every 30 seconds, so a power cut costs little more than that. Other options than at the
+start are refused by name (`--threads` and `--max-ram-mib` may change). A lock keeps two processes off one archive.
+
+**Encrypted archives.** Continuing needs the same password and uses the same salt and keys; every new frame gets its own random
+nonce. Log bodies are `nonce, AES-256-GCM(body)` under a key of their own, HKDF-SHA256(index_key, info="VFA2 checkpoint v1"), with
+the record number (u64) as associated data, so the log does not give away hashes of the content. Each saved frame is used at most once: equal
+chunks stay indistinguishable. A pack started without a password cannot be continued with one, or the other way round.
+
+To give up an interrupted pack, delete the files. `vfa a` has no checkpoints: it starts over, and the archive stays as it was.
+
 ## Recovery data
 
 Optional (`vfa c --recovery PERCENT`, or `vfa rr` for an existing archive). Extra data from which damaged parts of the archive
