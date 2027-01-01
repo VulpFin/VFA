@@ -38,20 +38,21 @@ static size_t stl_prefix(size_t n) { return n >= 84 ? 84 : 0; }
 static size_t stl_count(size_t n) { return (n - stl_prefix(n)) / 50; }
 
 /* A vulp-mesh layout that fits any n bytes (test_vfa.py has the same one): with 15000 or more, a mesh of 28-byte vertices
- * (position, normal, colour) whose triangles have one-byte vertex numbers and a pair of u16 per corner; then tables of
- * f64, i64 and i8 numbers. Returns its size. */
+ * (position, normal, colour) whose triangles have one-byte vertex numbers and, per corner, a pair of u16, an f64 normal, an
+ * f32 tangent and an f64 binormal; then tables of f64, i64 and i8 numbers and a track of f32. Returns its size. */
 static size_t mesh_layout(size_t n, uint8_t *lay)
 {
-    uint32_t w[64], k = 0, off = 0, i;
+    uint32_t w[96], k = 0, off = 0, i;
     if (n >= 15000) {
-        uint32_t nv = (uint32_t)(n / 2 / 28), nf = (uint32_t)(n / 4 / 15), f = nv * 28;
-        const uint32_t m[] = {1, 3, 1, 1, 1, 3, nv, 0, 28, 1, 2, 3, nv, 12, 28, 1, 4 | 3 << 8, 4, nv, 24, 28, 1,
-                              3, 3, nf, f, 12, 3 | 5 << 8 | 1 << 12, 2, nf * 3, f + 3, 15, 3};
-        memcpy(w, m, sizeof m); k = sizeof m / sizeof m[0]; off = f + nf * 15;
+        uint32_t nv = (uint32_t)(n / 2 / 28), nf = (uint32_t)(n / 4 / 195), f = nv * 28;
+        const uint32_t m[] = {1, 3, 4, 1, 1, 3, nv, 0, 28, 1, 2, 3, nv, 12, 28, 1, 4 | 3 << 8, 4, nv, 24, 28, 1,
+                              3, 3, nf, f, 192, 3 | 5 << 8 | 1 << 12, 2, nf * 3, f + 3, 195, 3, 2 | 1 << 8 | 1 << 14, 3, nf * 3, f + 15, 195, 3,
+                              5, 3, nf * 3, f + 87, 195, 3, 6 | 1 << 8 | 1 << 14, 3, nf * 3, f + 123, 195, 3};
+        memcpy(w, m, sizeof m); k = sizeof m / sizeof m[0]; off = f + nf * 195;
     }
-    for (i = 0; i < 3; i++) {
-        uint32_t size = i < 2 ? 16 : 2, rows = (uint32_t)((n - off) / 3 / size), ty = i == 0 ? 1 : i == 1 ? 8 : 2;
-        const uint32_t m[] = {0, ty << 8, 2, rows, off, size, 1};
+    for (i = 0; i < 4; i++) {
+        uint32_t size = i < 2 ? 16 : i < 3 ? 2 : 8, rows = (uint32_t)((n - off) / 3 / size), ty = i == 0 ? 1 : i == 1 ? 8 : i == 2 ? 2 : 0;
+        const uint32_t m[] = {0, ty << 8 | (i == 3 ? 7 : 0), 2, rows, off, size, 1};
         if (!rows) break;
         memcpy(w + k, m, sizeof m); k += 7; off += rows * size;
     }
@@ -177,7 +178,7 @@ static int digest(const char *path)
     }
     if (!bad) {                     /* vulp-mesh; output that would not fit in m+4096 counts as empty */
         size_t m = n < CM_DIGEST ? n : CM_DIGEST, mlen = 0, rlen = 0, cap = m + 4096, nlay;
-        uint8_t *ms = (uint8_t *)malloc(cap), *rest = (uint8_t *)malloc(m + 1), lay[256];
+        uint8_t *ms = (uint8_t *)malloc(cap), *rest = (uint8_t *)malloc(m + 1), lay[512];
         int rc;
         nlay = mesh_layout(m, lay);
         rc = ms && rest ? vulp_mesh_encode(in, m, lay, nlay, ms, cap, &mlen, rest, &rlen) : VULP_E_NOMEM;
@@ -213,7 +214,7 @@ static uint32_t rnd(void)                       /* xorshift64* */
 static int fuzz(const char *path, long iters, unsigned long seed)
 {
     size_t n, len[6], i, ncm, nst, nob, nms, nlay, nrest = 0;
-    uint8_t *in = slurp(path, &n), *enc[6], *mut, *out, lay[256], *rest;
+    uint8_t *in = slurp(path, &n), *enc[6], *mut, *out, lay[512], *rest;
     long it, refused = 0, same = 0, differ = 0;
     if (!in) { fprintf(stderr, "cannot read %s\n", path); return 1; }
     if (n > (1u << 20)) n = 1u << 20;
@@ -254,7 +255,7 @@ static int fuzz(const char *path, long iters, unsigned long seed)
             }
         }
         if (k == 5) {                          /* half of these get a damaged layout instead */
-            uint8_t l2[256];
+            uint8_t l2[512];
             memcpy(l2, lay, sizeof l2);
             if (nlay && rnd() % 2) { l2[rnd() % nlay] = (uint8_t)rnd(); memcpy(mut, enc[k], elen); mlen = elen; }
             rc = vulp_mesh_decode(mut, mlen, l2, nlay, rest, nrest, out, outn);
