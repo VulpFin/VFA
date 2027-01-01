@@ -37,7 +37,7 @@ vfa = "vfa:main"
 vfa-viewer = "vfa_viewer:main"
 
 [tool.setuptools]
-py-modules = ["vfa", "vfa_extract", "vfa2", "vfa2_recovery", "vulp_ref", "vfa_viewer", "vfa_version"]
+py-modules = ["vfa", "vfa_extract", "vfa2", "vfa2_recovery", "vulp_ref", "vfa_viewer", "vfa_create", "vfa_version"]
 
 [tool.setuptools.dynamic]
 version = { attr = "vfa_version.__version__" }
