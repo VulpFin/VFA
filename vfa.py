@@ -15,7 +15,7 @@
 
 #!/usr/bin/env python3
 from __future__ import annotations
-import argparse, getpass, io, os, shutil, sys, struct, time, pathlib, platform, json, stat, subprocess, ctypes
+import argparse, getpass, io, os, shutil, sys, struct, time, pathlib, platform, json, re, stat, subprocess, ctypes
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
@@ -982,6 +982,19 @@ def _v2_write(f, items, args, settings, **kw):
                 + (f" | dedup {w.dedup_segments} segments, {human_bytes(w.dedup_bytes)}" if w.cdc else ""))
     return w
 
+def _add_recovery(f, percent):
+    import vfa2_recovery
+    t0 = time.time(); lay = vfa2_recovery.add(f, percent)
+    LOGGER.info(f"Recovery data: {lay}, in {time.time() - t0:.2f}s")
+    print(f"Added recovery data: {lay}")
+
+def _percent(s):
+    """--recovery: whole percent of the archive's size, 0 for none."""
+    try: n = int(s.rstrip("%"))
+    except ValueError: n = -1
+    if not 0 <= n <= 100: raise argparse.ArgumentTypeError(f"{s!r} is not a whole number from 0 to 100")
+    return n
+
 def cmd_create_v2(args):
     """VFA2 (see VFA2.md). Coders: lz (default), cm (vulp-cm where it beats lz), tans or stored; filter per chunk: auto (default) or forced with
     --filter; content-defined dedup across chunks unless --no-dedup or encrypting."""
@@ -991,9 +1004,12 @@ def cmd_create_v2(args):
     settings = _v2_settings(args)
     pw = get_password(args) if _wants_password(args) else None
     items = _collect_items(args, args.solid)
-    with open(args.output, "wb") as f:
+    if args.recovery and os.path.exists(args.output) and not os.path.isfile(args.output):
+        raise SystemExit("--recovery needs an ordinary output file: the recovery data is put in front of the finished archive")
+    with open(args.output, "w+b" if args.recovery else "wb") as f:
         w = _v2_write(f, items, args, settings, password=pw,
                       kdf=(args.kdf_time or 3, args.kdf_mem_kib or 256 * 1024, args.kdf_parallel or 4))
+        if args.recovery: _add_recovery(f, args.recovery)
     print(f"Created {args.output} (VFA2) with {len(w.entries)} entry(s), {len(w.chunks)} chunk(s). Solid={bool(args.solid)}")
 
 def cmd_create(args):
@@ -1001,6 +1017,7 @@ def cmd_create(args):
     if args.format == "vfa2": return cmd_create_v2(args)
     if args.method in ("tans", "lz", "cm"): raise SystemExit(f"--method {args.method} is a VFA2 coder; add --format vfa2")
     if args.filter != "auto": raise SystemExit("--filter applies to --format vfa2 only")
+    if args.recovery: raise SystemExit("--recovery applies to --format vfa2 only")
     if args.stl != "auto": raise SystemExit("--stl applies to --format vfa2 only")
     if args.obj != "auto": raise SystemExit("--obj applies to --format vfa2 only")
     if getattr(args, "3mf") != "auto": raise SystemExit("--3mf applies to --format vfa2 only")
@@ -1137,6 +1154,7 @@ def cmd_list(args):
             total=sum(e["size"] for e in c.entries if e["entry_type"]==ET_FILE)
             print(f"Archive: {args.archive}\nFormat: {c.summary()}\nEncrypted: {c.encrypted}")
             print("Integrity: digest sha256, chunk + header + index CRC32s")
+            if c.recovery: print(f"Recovery data: {c.recovery}")
             print(f"Entries: {len(c.entries)}, Files total: {total} bytes")
             if getattr(args, "routing", False):
                 rt = {r.get("chunk"): r for r in c.routing()}
@@ -1171,12 +1189,31 @@ def cmd_test(args):
         try:
             st = c.test()
         except VFAError as e:
-            print(f"Block check: FAIL - {e}"); raise SystemExit(1)
+            print(f"Block check: FAIL - {e}"); _recovery_hint(args.archive); raise SystemExit(1)
         nfiles = sum(1 for e in c.entries if e["entry_type"]==ET_FILE)
         crc = ", CRC32 verified" if c.has_tocx else ", no block CRCs (VFA 1.0 archive)"
         unit = "chunks" if getattr(c, "format", "VFA1") == "VFA2" else "blocks"
         print(f"Tested {nfiles} files{' in SOLID stream' if c.solid else ''}, {st['blocks']} {unit}{crc}: OK.")
-        if ok is False: raise SystemExit(1)
+        rec_ok = _test_recovery(c) if unit == "chunks" else True
+        if ok is False: _recovery_hint(args.archive)
+        if ok is False or not rec_ok: raise SystemExit(1)
+
+def _test_recovery(c) -> bool:
+    """Check the recovery data of an open VFA2 archive, if it has any. An archive whose recovery data is damaged can
+    still be extracted, but not every later damage repaired."""
+    import vfa2, vfa2_recovery
+    if not c.arc_start: return True
+    with open(c.path, "rb") as f:
+        s = vfa2_recovery.Survey(f, blocks=False, footer=c.buf[c.footer_pos:c.footer_pos + vfa2.FOOTER_SIZE])
+    if s.lay is None: return True                          # an ordinary self-extractor
+    if s.damaged_packets:
+        print(f"Recovery data: DAMAGED, {s.damaged_packets} of {s.lay.packets} packets. The files are not affected; 'vfa r' makes it whole again.")
+        return False
+    print(f"Recovery data: {s.lay}: OK"); return True
+
+def _recovery_hint(path):
+    import vfa2_recovery
+    if vfa2_recovery.present(path): print(f"vfa: this archive has recovery data; try: vfa r {path}", file=sys.stderr)
 
 def cmd_extract(args):
     if LOGGER.level >= VLog.LEVELS["trace"]: LOGGER.trace("cmd_extract: extracting archive")
@@ -1253,12 +1290,78 @@ def _check_append_paths(old, items, folder):
                     raise SystemExit(f"Refusing to append: {f!r} would be both a file and a directory in the archive "
                                      f"({p!r} needs {d!r} as a directory)")
 
+def _take_place(tmp, path, before, name, nothing):
+    """Put the finished file tmp in the place of path, in one step, unless path was changed since `before` (its stat)."""
+    if not WIN:
+        try: os.chown(tmp, before.st_uid, before.st_gid)
+        except OSError: pass
+    shutil.copymode(path, tmp)
+    now = os.stat(path)
+    if (now.st_size, now.st_mtime_ns) != (before.st_size, before.st_mtime_ns):
+        raise SystemExit(f"{name} was changed by another program in the meantime; {nothing}")
+    try: os.replace(tmp, path)
+    except PermissionError as e:
+        raise SystemExit(f"Cannot replace {name} (is it open in another program?); {nothing}: {e}")
+
+def cmd_repair(args):
+    """Write a repaired copy of a damaged archive. The damaged file itself is never changed."""
+    import vfa2_recovery, tempfile
+    path = args.archive; root, ext = os.path.splitext(path); out = args.output or f"{root}.repaired{ext}"
+    if os.path.lexists(out): raise SystemExit(f"{out} exists already; choose another name with -o")
+    fd, tmp = tempfile.mkstemp(prefix=os.path.basename(out) + ".", suffix=".tmp", dir=os.path.dirname(os.path.abspath(out)))
+    try:
+        with os.fdopen(fd, "w+b") as f:
+            rep = vfa2_recovery.repair(path, f, tmp)
+            f.flush(); os.fsync(f.fileno())
+        if os.path.getsize(tmp): shutil.copymode(path, tmp); os.rename(tmp, out)
+    finally:
+        try: os.remove(tmp)
+        except OSError: pass
+    lay = rep["layout"]
+    if not os.path.exists(out): print(f"No damage found in {path}; nothing was written. Recovery data: {lay}")
+    else:
+        print(f"Repaired {path}: {rep['blocks']} of {lay.blocks} blocks and {rep['packets']} of {lay.packets} recovery packets were damaged.\n"
+              f"The archive in {out} matches its SHA-256 digest.")
+    if rep["program"]: print("Only the archive was checked: recovery data does not cover the program in front of it.")
+
+def cmd_recovery(args):
+    """Add recovery data to an existing VFA2 archive, replace it, or remove it (0). The archive itself stays the same."""
+    import vfa2, tempfile
+    path = os.path.realpath(args.archive); before = os.stat(path); folder = os.path.dirname(path)
+    if not os.access(path, os.W_OK): raise SystemExit(f"{args.archive} is read-only")
+    with vx.open_container(path) as c:
+        if getattr(c, "format", "VFA1") != "VFA2": raise SystemExit("Recovery data needs a VFA2 archive (vfa c --format vfa2)")
+        damaged = c.buf[:4] == vfa2.vfa2_recovery.MAGIC     # recovery data, though its last packet is not intact: it is made anew
+        if c.footer_pos + vfa2.FOOTER_SIZE != c.size or c.manifest or (c.stub_end and not damaged):
+            raise SystemExit("Recovery data can be added to a plain .vfa, not to an SFX/SFI executable: add it first, then pack")
+        if not c.arc_start and not args.percent: print(f"{args.archive} has no recovery data"); return
+        if c.verify_digest() is False: raise VFAError("Integrity check FAILED: the archive is corrupted or was modified; nothing was changed")
+        size = c.size - c.arc_start; need = size + size * args.percent // 100; free = shutil.disk_usage(folder).free
+        if free < need: raise SystemExit(f"Not enough free space in {folder}: a new copy of the archive is written first ({human_bytes(need)}; {human_bytes(free)} free)")
+        fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".", suffix=".tmp", dir=folder)
+        try:
+            with os.fdopen(fd, "w+b") as f:
+                pos = c.arc_start
+                while pos < c.size: n = min(1 << 22, c.size - pos); f.write(c.buf[pos:pos + n]); pos += n
+                if args.percent: _add_recovery(f, args.percent)
+                f.flush(); os.fsync(f.fileno())
+            c.close()
+            _take_place(tmp, path, before, args.archive, "nothing was changed")
+        except BaseException:
+            try: os.remove(tmp)
+            except OSError: pass
+            raise
+    if not args.percent: print(f"Removed the recovery data from {args.archive}")
+
 def cmd_append_v2(c, args):
     """Append to a VFA2 archive. The result is written next to the archive and then takes its place in one step, so
     an append that fails or is interrupted leaves the original as it was. Needs free space for a second copy."""
     import vfa2, tempfile
     vfa2.set_logger(LOGGER)
-    if c.arc_start != 0 or c.footer_pos + vfa2.FOOTER_SIZE != c.size:
+    if c.stub_end != 0 or c.manifest or c.footer_pos + vfa2.FOOTER_SIZE != c.size:
+        with open(args.archive, "rb") as f: head = f.read(4)
+        if head == vfa2.vfa2_recovery.MAGIC:
+            raise SystemExit("This archive's recovery data is damaged. Repair it first: vfa r " + args.archive)
         raise SystemExit("Append works on a plain .vfa, not on an SFX/SFI executable")
     if _wants_password(args) and not c.encrypted:
         raise SystemExit("This archive is not encrypted, and append cannot encrypt it: the new files would be readable "
@@ -1267,6 +1370,7 @@ def cmd_append_v2(c, args):
     if not os.access(path, os.W_OK): raise SystemExit(f"{args.archive} is read-only")
     before = os.stat(path)
     settings = _v2_settings(args)
+    percent = args.recovery if args.recovery is not None else c.recovery.percent if c.recovery else 0     # kept unless told otherwise
     _unlock(c, args)
     items = []
     for it in _collect_items(args, args.solid):
@@ -1277,26 +1381,18 @@ def cmd_append_v2(c, args):
     folder = os.path.dirname(path)
     _check_append_paths(c.entries, items, folder)
     free = shutil.disk_usage(folder).free
-    if free < c.size:
+    if free < c.size + c.size * percent // 100:
         raise SystemExit(f"Not enough free space in {folder}: append writes a new copy of the archive first "
                          f"({human_bytes(c.size)} plus the new files; {human_bytes(free)} free)")
     old_entries = len(c.entries); old_chunks = len(c.chunks)
     fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".", suffix=".tmp", dir=folder)
     try:
-        with os.fdopen(fd, "wb") as f:
+        with os.fdopen(fd, "w+b") as f:
             w = _v2_write(f, items, args, settings, base=c)
+            if percent: _add_recovery(f, percent)
             f.flush(); os.fsync(f.fileno())
         c.close()                                         # Windows cannot replace a file that is open
-        if not WIN:
-            try: os.chown(tmp, before.st_uid, before.st_gid)
-            except OSError: pass
-        shutil.copymode(path, tmp)
-        now = os.stat(path)
-        if (now.st_size, now.st_mtime_ns) != (before.st_size, before.st_mtime_ns):
-            raise SystemExit(f"{args.archive} was changed by another program during the append; nothing was appended")
-        try: os.replace(tmp, path)
-        except PermissionError as e:
-            raise SystemExit(f"Cannot replace {args.archive} (is it open in another program?); nothing was appended: {e}")
+        _take_place(tmp, path, before, args.archive, "nothing was appended")
     except BaseException:
         try: os.remove(tmp)
         except OSError: pass
@@ -1307,7 +1403,7 @@ def cmd_append_v2(c, args):
           + f"; {len(w.chunks) - old_chunks} new chunk(s), {len(w.entries)} entry(s) in total.")
 
 # append options that only VFA2 has, with their defaults: append to a VFA1 archive refuses them
-V2_APPEND_ONLY = {"filter": "auto", "stl": "auto", "obj": "auto", "3mf": "auto", "chunk_exp": 26, "no_dedup": False, "solid": False, "solid_by": "none", "threads": 0,
+V2_APPEND_ONLY = {"recovery": None, "filter": "auto", "stl": "auto", "obj": "auto", "3mf": "auto", "chunk_exp": 26, "no_dedup": False, "solid": False, "solid_by": "none", "threads": 0,
                   "max_ram_mib": 0, "winmeta": False, "posixmeta": False, "xattrs": False, "acl": False,
                   "selinux": False, "sparse": False}
 
@@ -1432,6 +1528,9 @@ def build_argparser():
                                "without vulp-3mf cannot unpack them. auto (default): only with --method cm")
         sp.add_argument("--chunk-exp", type=int, default=26, dest="chunk_exp",
                           help="VFA2: chunk size as power of two (default 2^26 = 64 MiB, max 2^30)")
+        sp.add_argument("--recovery", type=_percent, metavar="PERCENT", default=None,
+                          help="VFA2: add recovery data of this size (1-100 percent of the archive; 5 is usual), so that 'vfa r' can "
+                               "repair damage. Default: none; when appending: as the archive has it, and 0 removes it")
     def add_meta_options(sp):
         # Windows / POSIX meta
         sp.add_argument(
@@ -1556,6 +1655,14 @@ def build_argparser():
         "--password", action="store_true", help="Prompt for password if encrypted"
     )
 
+    # --- Repair, recovery data ---
+    ap_r = sub.add_parser("r", help="Repair a damaged archive that has recovery data (VFA2)")
+    ap_r.add_argument("archive")
+    ap_r.add_argument("-o", "--output", default=None, help="Repaired copy to write (default: NAME.repaired.vfa); the damaged file is kept")
+    ap_rr = sub.add_parser("rr", help="Add recovery data to an existing VFA2 archive, or change or remove it")
+    ap_rr.add_argument("archive")
+    ap_rr.add_argument("percent", type=_percent, nargs="?", default=5, help="Size in percent of the archive, 1-100 (default 5); 0 removes it")
+
     # --- Test ---
     ap_t = sub.add_parser("t", help="Test archive")
     ap_t.add_argument("archive")
@@ -1585,7 +1692,7 @@ def build_argparser():
     ap_x.add_argument("--sparse", action="store_true", help="Re-punch sparse holes (with --posixmeta, Linux)")
 
     # Logging + non-interactive password flags for all subcommands
-    for sp in (ap_c, ap_a, ap_l, ap_t, ap_x):
+    for sp in (ap_c, ap_a, ap_l, ap_t, ap_x, ap_r, ap_rr):
         sp.add_argument("--password-env", metavar="VAR", help="Read the password from environment variable VAR (implies --password)")
         sp.add_argument("--password-file", metavar="FILE", help="Read the password from FILE, trailing newline stripped (implies --password)")
         sp.add_argument("--log-level",
@@ -1596,6 +1703,8 @@ def build_argparser():
             help="Shortcut for --log-level info")
     return ap
 
+
+DAMAGE = re.compile(r"corrupt|damaged|integrity|CRC32|magic|truncated|too small", re.I)     # errors that recovery data may help with
 
 def main(argv=None):
     # set global logger
@@ -1623,9 +1732,12 @@ def main(argv=None):
         elif args.cmd=="l": cmd_list(args)
         elif args.cmd=="t": cmd_test(args)
         elif args.cmd=="x": cmd_extract(args)
+        elif args.cmd=="r": cmd_repair(args)
+        elif args.cmd=="rr": cmd_recovery(args)
         else: ap.print_help()
     except VFAError as e:
         print(f"vfa: error: {e}", file=sys.stderr)
+        if args.cmd in ("x", "t", "l", "a") and e.code != 5 and DAMAGE.search(str(e)): _recovery_hint(args.archive)
         raise SystemExit(e.code or 1)
 
 if __name__=="__main__": main()

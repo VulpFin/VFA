@@ -323,6 +323,29 @@ static PyObject *py_cdc(PyObject *self, PyObject *args)
     return res;
 }
 
+static PyObject *py_rs_apply(PyObject *self, PyObject *args)
+{
+    Py_buffer m, in;
+    Py_ssize_t rows, size;
+    PyObject *res;
+    int rc;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "y*ny*n", &m, &rows, &in, &size)) return NULL;
+    if (rows < 1 || rows > 255 || size < 1 || size > MAX_IN / 255 || m.len < rows || m.len % rows
+        || m.len / rows > 255 || in.len != m.len / rows * size) {
+        PyBuffer_Release(&m); PyBuffer_Release(&in); return err(VULP_E_PARAM);
+    }
+    res = PyBytes_FromStringAndSize(NULL, rows * size);
+    if (!res) { PyBuffer_Release(&m); PyBuffer_Release(&in); return NULL; }
+    Py_BEGIN_ALLOW_THREADS
+    rc = vulp_rs_apply((const uint8_t *)m.buf, (size_t)rows, (size_t)(m.len / rows), (const uint8_t *)in.buf, (size_t)size,
+                       (uint8_t *)PyBytes_AS_STRING(res));
+    Py_END_ALLOW_THREADS
+    PyBuffer_Release(&m); PyBuffer_Release(&in);
+    if (rc != VULP_OK) { Py_DECREF(res); return err(rc); }
+    return res;
+}
+
 static PyMethodDef methods[] = {
     {"tans_encode", py_tans_encode, METH_VARARGS, "tans_encode(data) -> bytes"},
     {"tans_decode", py_tans_decode, METH_VARARGS, "tans_decode(payload, raw_size) -> bytes (ValueError if corrupt)"},
@@ -341,6 +364,7 @@ static PyMethodDef methods[] = {
     {"deflate", py_deflate, METH_VARARGS, "deflate(data, method, size) -> bytes (ValueError unless there are exactly size)"},
     {"deflate_find", py_deflate_find, METH_VARARGS, "deflate_find(data, wanted) -> the method that turns data into wanted, or 0"},
     {"cdc", py_cdc, METH_VARARGS, "cdc(data, min_size, avg_log, max_size) -> list of segment end offsets"},
+    {"rs_apply", py_rs_apply, METH_VARARGS, "rs_apply(matrix, rows, data, block size) -> matrix x data over GF(2^8), as rows blocks"},
     {NULL, NULL, 0, NULL}
 };
 

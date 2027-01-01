@@ -9,7 +9,7 @@ VFA correctness harness (VFA1 and VFA2). No pytest needed:
     python test_vfa.py --big            # also the >4 GiB single-file tests (needs ~13 GB free, slow)
     python test_vfa.py --fuzz 5000      # more fuzz cases per archive (default 600)
     python test_vfa.py --only fuzz,ra   # groups: roundtrip,sample,encrypt,append,ra,refuse,paths,fuzz,determinism,sfx,signed,
-                                        #         codec,native,lz,cm,stl,obj,3mf,dedup,create,big
+                                        #         codec,native,lz,cm,stl,obj,3mf,dedup,recovery,create,big
 
 What "pass" means:
   roundtrip     every file comes back byte-identical (all methods x solid/non-solid, multi-block, edge-case files)
@@ -23,6 +23,7 @@ What "pass" means:
   native        (VFA2) the C codec built by every available compiler at -O0 and -O3 (MSVC /Od and /O2 on Windows)
                 gives identical output; no float/double in the codec source (C and Python, AST-checked); no
                 floating-point instruction in the compiled object; sanitizer (ASan+UBSan) fuzz of the C decoder
+  recovery      (VFA2) damage within the promised limits is repaired to the same bytes, everything else is refused
   create        jobs of the creation window: names, options, encryption, failure and cancelling; with a display, the window too
 Failing fuzz inputs are saved to ./fuzz_failures/ for reproduction.
 """
@@ -1171,7 +1172,7 @@ def t2_codec(work, corpus):
 
 # ---- native builds
 
-NATIVE_SRC = ["vulp/vulp.c", "vulp/vulp_lz.c", "vulp/vulp_cm.c", "vulp/vulp_stl.c", "vulp/vulp_obj.c", "vulp/vulp_zip.c", "vulp/vulpcli.c"]
+NATIVE_SRC = ["vulp/vulp.c", "vulp/vulp_lz.c", "vulp/vulp_cm.c", "vulp/vulp_stl.c", "vulp/vulp_obj.c", "vulp/vulp_zip.c", "vulp/vulp_rs.c", "vulp/vulpcli.c"]
 FP_TYPES = re.compile(r"\b(float|double|_Float\d+|__fp16|_Complex|fenv_t)\b|#\s*include\s*<(math|fenv|tgmath|complex)\.h>|\b(fabs|sqrt|pow|exp|log|log2|floor|ceil|round)\s*\(")
 # x86 floating-point arithmetic/conversion (SSE/AVX scalar+packed, x87). Plain moves/bitwise (movaps, pxor) are integer-safe.
 FP_INSN = re.compile(r"\b(v?(add|sub|mul|div|sqrt|min|max|rcp|rsqrt|round|cmp|comi|ucomi|h?addsub|hadd|hsub|dp)(ss|sd|ps|pd)|"
@@ -1213,7 +1214,7 @@ def t2_native(work, corpus):
     srcs = [str(HERE / s) for s in NATIVE_SRC]
     # 1. source lint: no floating-point types or math in the codec (C) ...
     hits = []
-    for f in ["vulp/vulp.c", "vulp/vulp_lz.c", "vulp/vulp_cm.c", "vulp/vulp_stl.c", "vulp/vulp_obj.c", "vulp/vulp_zip.c", "vulp/vulp.h", "vulp/vulpcli.c", "vulp/vulpmodule.c"]:
+    for f in ["vulp/vulp.c", "vulp/vulp_lz.c", "vulp/vulp_cm.c", "vulp/vulp_stl.c", "vulp/vulp_obj.c", "vulp/vulp_zip.c", "vulp/vulp_rs.c", "vulp/vulp.h", "vulp/vulpcli.c", "vulp/vulpmodule.c"]:
         for ln, line in enumerate(strip_c_comments((HERE / f).read_text()).splitlines(), 1):
             if FP_TYPES.search(line): hits.append(f"{f}:{ln}: {line.strip()}")
     check("native: no float/double/<math.h> in the C codec sources", not hits, str(hits[:5]))
@@ -1315,7 +1316,7 @@ def t2_native(work, corpus):
     objs = []
     for label, mk in comps:
         if "O0" in label or "Od" in label: continue
-        for src in ("vulp/vulp.c", "vulp/vulp_lz.c", "vulp/vulp_cm.c", "vulp/vulp_stl.c", "vulp/vulp_obj.c", "vulp/vulp_zip.c"):
+        for src in ("vulp/vulp.c", "vulp/vulp_lz.c", "vulp/vulp_cm.c", "vulp/vulp_stl.c", "vulp/vulp_obj.c", "vulp/vulp_zip.c", "vulp/vulp_rs.c"):
             obj = work / ("obj_" + re.sub(r"\W+", "_", label + "_" + src) + ".o")
             argv, env = mk([str(HERE / src)], obj)
             r = subprocess.run(argv, capture_output=True, text=True, env=env, cwd=work)
@@ -1388,6 +1389,169 @@ def t2_native(work, corpus):
                   "; ".join(f"rc={l.returncode} {l.stderr[-200:]}" for l in logs if l.returncode))
     else:
         skip("native: clang UBSan (trap mode)", "no clang (Windows: run on Linux/WSL)")
+
+# ================================================================ VFA2 recovery data (vfa2_recovery.py)
+
+def t2_recovery(work, corpus, quick):
+    """Recovery data: the archive inside is untouched, damage within the promised limits is always repaired to the same
+    bytes, and anything else is refused, never repaired wrongly."""
+    import vfa2 as V2, vfa2_recovery as RC, vulp_ref as R
+    rnd = random.Random(2027); d = work / "rec"; shutil.rmtree(d, ignore_errors=True); d.mkdir(); q = d / "in.vfa"; o = d / "out.vfa"
+    def protect(data, percent):
+        q.write_bytes(data)
+        with open(q, "r+b") as f: lay = RC.add(f, percent)
+        return q.read_bytes(), lay
+    def repair(data):
+        """Repaired bytes, b"" if nothing was wrong, or the error text."""
+        q.write_bytes(data)
+        try:
+            with open(o, "w+b") as f: RC.repair(str(q), f, str(o))
+        except vx.VFAError as e: return str(e)
+        return o.read_bytes()
+    # 1. arithmetic
+    if V2.NATIVE:
+        bad = [(r, c, n) for r, c, n in ((1, 1, 1), (3, 5, 7), (8, 9, 4096), (13, 242, 4099), (127, 128, 64), (255, 255, 3))
+               for m, x in [(rnd.randbytes(r * c), rnd.randbytes(c * n))] if V2._native.rs_apply(m, r, x, n) != R.rs_apply(m, r, x, n)]
+        check("vfa2 recovery: C and reference matrix products agree", not bad, str(bad))
+    else: skip("vfa2 recovery: C and reference matrix products agree", V2.NATIVE_PROBLEM)
+    import itertools
+    k, m = 6, 4; data = rnd.randbytes(k * 16); par = V2._native.rs_apply(RC._coefficients(range(m), k), m, data, 16); bad = 0
+    for e in range(1, m + 1):
+        for lost in itertools.combinations(range(k), e):
+            for rows in itertools.combinations(range(m), e):
+                x = bytearray(data)
+                for c, r in zip(lost, rows): x[c * 16:c * 16 + 16] = par[r * 16:r * 16 + 16]
+                bad += V2._native.rs_apply(RC._decoder(k, list(lost), list(rows)), e, x, 16) != b"".join(data[c * 16:c * 16 + 16] for c in lost)
+    check("vfa2 recovery: any blocks of a group are computed from any equally many parity blocks", not bad, str(bad))
+    # 2. layouts
+    foot = lambda n: (lambda b: b + struct.pack("<I", V2.crc32(b)) + V2.END_MAGIC)(V2.FOOT.pack(50, 1, n, 1, bytes(32))); bad = []
+    for n in (117, 511, 513, 10_000, 99_999, 10 ** 6, 10 ** 8, 10 ** 10, 10 ** 13):
+        for pc in (1, 2, 5, 10, 33, 50, 99, 100):
+            l = RC.Layout.plan(foot(n), pc); got = RC.Layout.parse(RC.HEAD.pack(RC.MAGIC, l.k, l.m, l.log, pc, l.groups, l.packets - 1, l.footer, 0))
+            if got is None or got[1] != l.packets - 1 or l.k * l.groups < l.blocks or l.k + l.m > 255: bad.append((n, pc))
+            if n >= 10 ** 6 and not n * pc // 100 <= l.size <= n * pc * 13 // 1000 + 3 * l.packet * l.groups: bad.append((n, pc, l.size))
+    check("vfa2 recovery: every size and percentage gives a valid layout of about the size asked for", not bad, str(bad))
+    # 3. damage at library level
+    files = [("z/a.bin", rnd.randbytes(150_000)), ("z/b.txt", b"text " * 9000), ("z/c.bin", rnd.randbytes(90_001)), ("z/e", b"")]
+    plain = build2(d / "p.vfa", files).read_bytes(); tiny = build2(d / "t.vfa", [("z/a", b"hi")]).read_bytes()
+    wrong = []; n_ok = 0; not_exact = lambda r, full: r not in (b"", full) if isinstance(r, bytes) else False
+    for name, arc, pc in (("5%", plain, 5), ("30%", plain, 30), ("100%", plain, 100), ("tiny", tiny, 5)):
+        full, lay = protect(arc, pc)
+        if full[lay.size:] != arc: wrong.append((name, "the archive changed"))
+        if protect(arc, pc)[0] != full: wrong.append((name, "not deterministic"))
+        if repair(full) != b"": wrong.append((name, "undamaged file not recognised"))
+        L = len(full); reach = min(lay.reach, L - lay.packet); cuts = {0, lay.size, lay.size - reach // 2, L - reach, L - 1, lay.size - 1}
+        cuts |= {rnd.randrange(L) for _ in range(12 if quick else 60)}
+        for at in cuts:                                  # one damaged place, as long as is promised, anywhere
+            at = max(0, min(at, L - 1)); b = bytearray(full); end = min(L, at + reach)
+            b[at:end] = rnd.randbytes(end - at) if at & 1 else bytes(end - at); r = repair(bytes(b)); n_ok += 1
+            only_packets = end <= lay.size and "itself is undamaged" in str(r)       # no packet is left, and none is needed
+            if r != full and bytes(b) != full and not only_packets: wrong.append((name, "burst", at, r if isinstance(r, str) else len(r)))
+        for cut in (1, 66, reach // 2, reach):           # missing at the end, missing at the start, junk at the end
+            for what, b in (("truncated", full[:L - cut]), ("front missing", full[cut:]), ("junk after", full + bytes(cut)), ("missing in the packets", full[:300] + full[300 + cut:])):
+                r = repair(b); n_ok += 1
+                if r != full and not (what == "missing in the packets" and "itself is undamaged" in str(r)): wrong.append((name, what, cut, r if isinstance(r, str) else len(r)))
+        if name != "tiny":
+            for _ in range(4 if quick else 20):          # bytes lost or inserted in the middle of the archive: the rest moves
+                at = rnd.randrange(lay.size + 1, L); n = rnd.randrange(1, max(2, reach // 2))
+                for what, b in (("deleted", full[:at] + full[at + n:]), ("inserted", full[:at] + rnd.randbytes(n) + full[at:])):
+                    r = repair(b); n_ok += 1
+                    if r != full: wrong.append((name, what, at, n, r if isinstance(r, str) else len(r)))
+            b = bytearray(full)                          # one bad byte in M blocks of every group, all packets intact
+            for g in range(lay.groups):
+                for c in rnd.sample(range(lay.k - 1), min(lay.m, lay.k - 1)): b[lay.size + ((c * lay.groups + g) << lay.log) + 5] ^= 1
+            if repair(bytes(b)) != full: wrong.append((name, "scattered"))
+            b = bytearray(full)                          # one packet of each group is left, and one block is bad
+            for n in range(lay.groups, lay.packets): b[n * lay.packet + 1000 % lay.packet] ^= 1
+            b[lay.size + 7] ^= 1
+            if repair(bytes(b)) != full: wrong.append((name, "one packet left"))
+            if lay.m + 1 < lay.k:                        # one block too many
+                b = bytearray(full)
+                for c in range(lay.m + 1): b[lay.size + ((c * lay.groups) << lay.log) + 5] ^= 1
+                if "Too much is damaged" not in str(repair(bytes(b))): wrong.append((name, "beyond repair"))
+    check(f"vfa2 recovery: damage within the promised limits is repaired to the same bytes ({n_ok} cases)", not wrong, str(wrong[:5]))
+    check("vfa2 recovery: a file without packets is refused", "No usable recovery data" in str(repair(plain)))
+    # an archive that holds another archive with recovery data: the inner packets must not be taken for its own
+    inner, _ = protect(tiny, 50); nest = build2(d / "n.vfa", [("z/in.vfa", inner), ("z/x", rnd.randbytes(50_000))]).read_bytes(); nested, lay = protect(nest, 10)
+    b = bytearray(nested); b[lay.size + 200] ^= 1; r1 = repair(bytes(b)); b = bytearray(nest); b[-9] ^= 1; r2 = repair(bytes(b)); r3 = repair(nest)
+    check("vfa2 recovery: packets of an archive inside the archive are not used", r1 == nested and isinstance(r2, str) and isinstance(r3, str), f"{r2!r:.200} {r3!r:.200}")
+    # 4. random and crafted damage: the original, or a refusal
+    full, lay = protect(plain[:], 20); bad = []; stats = {"repaired": 0, "refused": 0}
+    for it in range(60 if quick else 600):
+        b = bytearray(full)
+        for _ in range(rnd.choice((1, 3, 30, 200))):
+            at = rnd.randrange(len(b)) if it % 3 else rnd.randrange(lay.packets) * lay.packet + rnd.randrange(RC.HEAD.size + 9)
+            if it % 5 == 4 and len(b) > 9000: del b[at:at + rnd.randrange(3000)]
+            elif at < len(b): b[at] = rnd.randrange(256)
+        if it % 4 == 0:                                  # a packet with other numbers in it and a valid CRC32
+            n = rnd.randrange(lay.packets) * lay.packet; c = bytearray(full[n:n + lay.packet]); c[rnd.choice((4, 5, 6, 7, 8, 9, 12, 13, 19, 90, 1500))] = rnd.randrange(256)
+            c[-RC.TAIL.size:-RC.TAIL.size + 4] = struct.pack("<I", V2.crc32(bytes(c[:-RC.TAIL.size]))); b[n:n + lay.packet] = c
+        try: r = repair(bytes(b))
+        except Exception as e: bad.append((it, repr(e))); continue
+        if isinstance(r, str): stats["refused"] += 1
+        elif r == full or (r == b"" and bytes(b) == full): stats["repaired"] += 1
+        elif it % 4 == 0 and r.endswith(plain): stats["repaired"] += 1      # a forged first packet can change the packets, not the archive
+        else: bad.append((it, len(r)))
+    check(f"vfa2 recovery: random damage gives the original or a refusal {stats}", not bad and all(stats.values()), str(bad[:5]))
+    mine = RC.Layout.plan(foot(500), 5); head = lambda g: RC.HEAD.pack(RC.MAGIC, 1, 2, 9, 5, g, 0, mine.footer, 0)
+    check("vfa2 recovery: a packet that claims more groups than there are blocks is ignored", RC.Layout.parse(head(1)) is not None and RC.Layout.parse(head(2)) is None and RC.Layout.parse(head(10 ** 8)) is None)
+    # 5. without the C codec: the same bytes
+    code = ("import sys; sys.path.insert(0, sys.argv[1]); sys.modules['_vulp'] = None\nimport vfa2, vfa2_recovery as RC; assert not vfa2.NATIVE\n"
+            "with open(sys.argv[2], 'r+b') as f: RC.add(f, 20)\n"
+            "b = bytearray(open(sys.argv[2], 'rb').read()); w = bytes(b); b[-5000:] = bytes(5000); open(sys.argv[2], 'wb').write(b)\n"
+            "with open(sys.argv[3], 'w+b') as f: RC.repair(sys.argv[2], f, sys.argv[3])\nassert open(sys.argv[3], 'rb').read() == w; open(sys.argv[2], 'wb').write(w)")
+    q.write_bytes(plain); r = subprocess.run([PY, "-c", code, str(HERE), str(q), str(o)], capture_output=True, text=True)
+    check("vfa2 recovery: without the C codec, the same bytes are written and repaired", r.returncode == 0 and q.read_bytes() == full, r.stderr[-300:])
+
+    # 6. the command line
+    env = {"VFA_TEST_PW": "pw"}; pw = ["--password-env", "VFA_TEST_PW", "--kdf-mem-kib", "8192", "--kdf-time", "1", "--kdf-parallel", "1"]; xpw = pw[:2]
+    def scribble(path, dst, *places):
+        b = bytearray(path.read_bytes())
+        for at, n in places: b[at:at + n if at + n else None] = b"\xa5" * n
+        dst.write_bytes(b); return dst
+    with_, without = d / "w.vfa", d / "wo.vfa"
+    vfa("c", without, corpus.name, "--format", "vfa2", cwd=corpus.parent); r = vfa("c", with_, corpus.name, "--format", "vfa2", "--recovery", "10", cwd=corpus.parent)
+    ref = with_.read_bytes(); ok, why = extract_cmp(with_, corpus, work); t = vfa("t", with_)
+    check("vfa2 recovery: 'c --recovery' puts packets before the same archive; it lists, tests and extracts", r.returncode == 0 and ref.endswith(without.read_bytes())
+          and len(ref) > len(without.read_bytes()) and ok and ": OK" in t.stdout.splitlines()[-1] and "Recovery data: 10%" in vfa("l", with_).stdout, f"{why} {t.stdout[-200:]}")
+    bad = scribble(with_, d / "bad.vfa", (len(ref) // 2, 3000), (-66, 66)); before = bad.read_bytes(); t = vfa("t", bad, expect=None); x = vfa("x", bad, "-o", d / "no", expect=None)
+    r = vfa("r", bad); out = d / "bad.repaired.vfa"
+    check("vfa2 recovery: a damaged archive fails with a pointer to 'vfa r', which writes a repaired copy and keeps the damaged file",
+          t.returncode and x.returncode and "vfa r" in t.stderr and "vfa r" in x.stderr and r.returncode == 0 and out.read_bytes() == ref and bad.read_bytes() == before, r.stderr[-200:])
+    r1 = vfa("r", bad, expect=None); r2 = vfa("r", with_); r3 = vfa("r", without, expect=None)
+    check("vfa2 recovery: 'r' never overwrites, writes nothing for an undamaged archive, and refuses one without recovery data",
+          r1.returncode and "exists already" in r1.stderr and r2.returncode == 0 and "No damage" in r2.stdout and not (d / "w.repaired.vfa").exists()
+          and r3.returncode and "No usable recovery" in r3.stderr and not list(d.glob("*.tmp")))
+    for at, what in ((50, "first"), (len(ref) - len(without.read_bytes()) - 50, "last")):
+        b = scribble(with_, d / f"pk{what}.vfa", (at, 4)); t = vfa("t", b, expect=None); a = vfa("a", b, corpus.name, cwd=corpus.parent, expect=None if what == "last" else 0); r = vfa("r", scribble(with_, b, (at, 4)))
+        check(f"vfa2 recovery: damage in the {what} packet: 't' reports it, 'r' renews it" + (", 'a' asks for that" if what == "last" else ""), t.returncode == 1 and "DAMAGED" in t.stdout
+              and (d / f"pk{what}.repaired.vfa").read_bytes() == ref and (what == "first" or (a.returncode and "vfa r" in a.stderr)) and extract_cmp(b, corpus, work)[0], t.stdout[-200:] + a.stderr[-200:])
+    c = d / "rr.vfa"; shutil.copyfile(without, c); r = vfa("rr", c, "10"); same = c.read_bytes() == ref; vfa("rr", c); five = vfa("l", c).stdout; vfa("rr", scribble(with_, c, (len(ref) - len(without.read_bytes()) - 50, 4)), "10"); renewed = c.read_bytes() == ref; vfa("rr", c, "0")
+    check("vfa2 recovery: 'rr' adds, changes, renews and removes recovery data", same and renewed and "Recovery data: 5%" in five and c.read_bytes() == without.read_bytes() and not list(d.glob("*.tmp")))
+    extra = d / "extra"; extra.mkdir(); (extra / "new.bin").write_bytes(rnd.randbytes(40_000)); c1, c2, c3 = d / "a1.vfa", d / "a2.vfa", d / "a3.vfa"
+    shutil.copyfile(with_, c1); shutil.copyfile(with_, c3); shutil.copyfile(without, c2); vfa("a", c1, "new.bin", cwd=extra); vfa("a", c2, "new.bin", "--recovery", "10", cwd=extra); vfa("a", c3, "new.bin", "--recovery", "0", cwd=extra)
+    vfa("r", scribble(c1, d / "a1b.vfa", (-9000, 9000)))
+    check("vfa2 recovery: append renews it for the whole archive, can add it, and can drop it", c1.read_bytes() == c2.read_bytes() and c1.read_bytes().endswith(c3.read_bytes())
+          and c3.read_bytes()[:4] == b"VFA2" and (d / "a1b.repaired.vfa").read_bytes() == c1.read_bytes())
+    enc = d / "enc.vfa"; vfa("c", enc, corpus.name, "--format", "vfa2", "--recovery", "10", *pw, cwd=corpus.parent, env=env); eb = enc.read_bytes(); r = vfa("r", scribble(enc, d / "encb.vfa", (-4000, 4000)))
+    vfa("a", d / "encb.repaired.vfa", "new.bin", *xpw, cwd=extra, env=env); t = vfa("t", d / "encb.repaired.vfa", *xpw, env=env)
+    check("vfa2 recovery: an encrypted archive is repaired without its password, and still appends and tests with it", r.returncode == 0 and t.returncode == 0 and "Recovery data: 10%" in t.stdout, r.stderr[-200:] + t.stdout)
+    for nm, argv in (("VFA1", ["c", d / "v1.vfa", corpus.name, "--recovery", "5"]), ("a percentage above 100", ["c", d / "v1.vfa", corpus.name, "--format", "vfa2", "--recovery", "101"])):
+        r = vfa(*argv, cwd=corpus.parent, expect=None); check(f"vfa2 recovery: refused for {nm}", r.returncode != 0 and "Traceback" not in r.stderr and not (d / "v1.vfa").exists())
+
+    # 7. inside a self-extractor: packets, manifest, archive
+    import pack_sfi as PS
+    cookie = struct.pack("!8sIIII64s", PS.PYI_MAGIC, 3088, 100, 50, 313, b"libpython3.13.so"); stub = d / "stub.exe"; stub.write_bytes(b"MZ" + os.urandom(2000) + os.urandom(3000) + cookie)
+    src = d / "app"; src.mkdir(); (src / "inner.exe").write_bytes(os.urandom(9000) + PS.PYI_MAGIC + os.urandom(90_000)); pv = d / "app.vfa"; vfa("c", pv, "app", "--format", "vfa2", "--recovery", "10", cwd=d)
+    for mode in ("sfi", "sfx"):
+        exe = d / f"{mode}.exe"; r = subprocess.run([PY, str(HERE / "pack_sfi.py"), "--stub", str(stub), "--archive", str(pv), "-o", str(exe), *(["--sfx"] if mode == "sfx" else ["--name", "T", "--description", "ends in /VFIM1, or not"])], capture_output=True, text=True)
+        b = exe.read_bytes(); cut = d / f"{mode}_cut.exe"; cut.write_bytes(b[:-88 - 66]); r4 = vfa("r", cut, expect=None); whole = d / f"{mode}_cut.repaired.exe"; ok = r.returncode == 0
+        if ok:
+            with vx.open_container(str(exe)) as c: ok = c.stub_bytes == stub.read_bytes() and c.recovery is not None and (c.manifest or {}).get("name") == (None if mode == "sfx" else "T") and c.verify_digest()
+        n = exe.stat().st_size; bx = scribble(exe, d / f"{mode}_b.exe", (n - 88 - 5000, 5000)); r2 = vfa("r", bx, expect=None); out = d / f"{mode}_b.repaired.exe"; x = d / f"{mode}_x"
+        r3 = subprocess.run([PY, str(HERE / "sfx_stub.py"), "--from-file", str(out), "-o", str(x)], capture_output=True, text=True)
+        check(f"vfa2 recovery: {mode.upper()} keeps it, stubs find program, manifest and archive, and a damaged or cut-off one is repaired", ok and whole.exists() and whole.read_bytes() == b[:-88] and out.exists() and out.read_bytes() == b
+              and r3.returncode == 0 and (x / "app/inner.exe").read_bytes() == (src / "inner.exe").read_bytes() and "does not cover the program" in r2.stdout, r.stderr[-200:] + r2.stderr[-300:] + r3.stderr[-200:])
 
 # ================================================================ VFA2 M4: vulp-lz + cross-chunk dedup
 
@@ -2459,7 +2623,7 @@ def main():
     ap.add_argument("--fuzz", type=int, default=None); ap.add_argument("--only"); ap.add_argument("--keep", action="store_true")
     a = ap.parse_args()
     groups = set(a.only.split(",")) if a.only else {"roundtrip", "sample", "encrypt", "append", "ra", "refuse", "paths",
-                                                     "fuzz", "determinism", "sfx", "signed", "codec", "native", "lz", "cm", "stl", "obj", "3mf", "dedup", "create"}
+                                                     "fuzz", "determinism", "sfx", "signed", "codec", "native", "lz", "cm", "stl", "obj", "3mf", "dedup", "recovery", "create"}
     if a.big: groups.add("big")
     n = a.fuzz if a.fuzz is not None else (150 if a.quick else 600)
     work = pathlib.Path(tempfile.mkdtemp(prefix="vfa-test-"))
@@ -2480,7 +2644,7 @@ def main():
                  ("native", lambda c: t2_native(work, c)), ("lz", lambda c: t2_lz(work, c)),
                  ("cm", lambda c: t2_cm(work, c, a.quick)),
                  ("stl", lambda c: t2_stl(work, a.quick)), ("obj", lambda c: t2_obj(work, a.quick)), ("3mf", lambda c: t2_3mf(work, a.quick)),
-                 ("dedup", lambda c: t2_dedup(work, c)), ("fuzz", lambda c: t2_fuzz(work, n, a.quick)),
+                 ("dedup", lambda c: t2_dedup(work, c)), ("recovery", lambda c: t2_recovery(work, c, a.quick)), ("fuzz", lambda c: t2_fuzz(work, n, a.quick)),
                  ("create", lambda c: t_create(work, "vfa2")), ("big", lambda c: t_big(work, "vfa2"))],
     }
     try:
