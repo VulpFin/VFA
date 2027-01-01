@@ -1322,10 +1322,10 @@ def cmd_recovery(args):
     if not os.access(path, os.W_OK): raise SystemExit(f"{args.archive} is read-only")
     with vx.open_container(path) as c:
         if getattr(c, "format", "VFA1") != "VFA2": raise SystemExit("Recovery data needs a VFA2 archive (vfa c --format vfa2)")
-        if c.footer_pos + vfa2.FOOTER_SIZE != c.size or c.manifest or (c.stub_end and not vfa2.vfa2_recovery.present(path, 4)):
+        damaged = c.buf[:4] == vfa2.vfa2_recovery.MAGIC     # recovery data, though its last packet is not intact: it is made anew
+        if c.footer_pos + vfa2.FOOTER_SIZE != c.size or c.manifest or (c.stub_end and not damaged):
             raise SystemExit("Recovery data can be added to a plain .vfa, not to an SFX/SFI executable: add it first, then pack")
-        if c.stub_end: raise SystemExit("This archive's recovery data is damaged. Repair it first: vfa r " + args.archive)
-        if not c.recovery and not args.percent: print(f"{args.archive} has no recovery data"); return
+        if not c.arc_start and not args.percent: print(f"{args.archive} has no recovery data"); return
         if c.verify_digest() is False: raise VFAError("Integrity check FAILED: the archive is corrupted or was modified; nothing was changed")
         size = c.size - c.arc_start; need = size + size * args.percent // 100; free = shutil.disk_usage(folder).free
         if free < need: raise SystemExit(f"Not enough free space in {folder}: a new copy of the archive is written first ({human_bytes(need)}; {human_bytes(free)} free)")

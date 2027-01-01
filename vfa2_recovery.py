@@ -286,14 +286,23 @@ def _copy(f, pos, n, out):
         if not b: return
         out.write(b); n -= len(b)
 
+def _verified(path, arc=None, lay=None) -> bool:
+    """Is the archive in this file undamaged (and does it begin at arc, with the recovery data lay)?"""
+    import vfa2
+    try:
+        with vfa2.Archive2(path) as c:
+            return (lay is None or (c.arc_start == arc and c.recovery is not None and c.recovery.same(lay))) and bool(c.verify_digest())
+    except VFAError: return False
+
 def repair(path, out, name) -> dict:
     """Write a repaired copy of the archive at path to out, a file open for reading and writing that is called name, and
-    check it against the archive's SHA-256. Returns what was wrong; if that is nothing, out stays empty. Raises VFAError if it cannot be done.
+    check it against the archive's SHA-256. Returns what was wrong; if that is nothing, out stays empty. Raises VFAError
+    if it cannot be done.
     A self-extractor's program, the manifest and a signature are copied as they are: recovery data covers the archive."""
-    import vfa2
     with open(path, "rb") as f:
         s = Survey(f); lay = s.lay
-        if lay is None: raise VFAError("No usable recovery data was found in this file.")
+        if lay is None:
+            raise VFAError("No usable recovery data was found in this file." + (" But the archive itself is undamaged." if _verified(path) else ""))
         gone = s.beyond(); lost = sum(map(len, s.lost.values())); groups_gone = s.known.count(0)
         report = {"layout": lay, "blocks": lost, "packets": s.damaged_packets, "program": False}
         if gone:
@@ -303,13 +312,15 @@ def repair(path, out, name) -> dict:
         found = [w for w in s.where if w < UNKNOWN]; begin, end = (s.starts[found[0]], s.starts[found[-1]]) if found else (s.starts[0],) * 2
         report["program"] = not plain
         if not lost and not s.damaged_packets and not groups_gone and s.first == s.last and begin == end and len(set(found)) == 1 \
-                and (not plain or (begin == lay.size and begin + lay.length == s.file_size)): return report
+                and (not plain or (begin == lay.size and begin + lay.length == s.file_size)):
+            if _verified(path, begin, lay): return report
+            raise VFAError("No usable recovery data was found in this file, only that of an archive inside it.")
         if not plain: _copy(f, 0, s.first, out)
         at = out.tell(); out.seek(at + lay.size)
         if not plain:                                     # a manifest stands between the packets and the archive
             between = begin - (s.last + lay.size)
             if 0 < between <= MAX_MANIFEST: _copy(f, s.last + lay.size, between, out)
-        arc = out.tell(); now = 0
+        arc = out.tell(); now = found[0] if found else 0
         for i in range(lay.blocks):
             w = s.where[i]
             if w == LOST: continue
@@ -321,10 +332,7 @@ def repair(path, out, name) -> dict:
         if not plain: _copy(f, end + lay.length, s.file_size, out)
         _write_packets(out, at, arc, lay)
         out.flush()
-    bad = VFAError("The repaired archive does not match its SHA-256 digest" + (", because parts whose recovery data is gone "
-                   "are damaged too." if groups_gone else ": this recovery data does not fit this archive."))
-    try:
-        with vfa2.Archive2(name) as c: ok = c.arc_start == arc and c.recovery is not None and c.recovery.same(lay) and c.verify_digest()
-    except VFAError: ok = False
-    if not ok: raise bad
+    if not _verified(name, arc, lay):
+        raise VFAError("The repaired archive does not match its SHA-256 digest" + (", because parts whose recovery data is gone "
+                       "are damaged too." if groups_gone else ": this recovery data does not fit this archive."))
     return report
