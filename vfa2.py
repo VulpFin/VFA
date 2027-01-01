@@ -1122,8 +1122,10 @@ class CheckpointWriter(Writer2):
     def _open(self, password, kw):
         opened = lambda p: os.fdopen(os.open(p, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o666), "r+b")
         self.log = opened(self.out + CP_LOG)
-        if not _lock_file(self.log) or not os.path.exists(self.out + CP_LOG) or not os.path.samestat(os.stat(self.out + CP_LOG), os.fstat(self.log.fileno())):
-            raise VFAError(f"Another process is creating {self.out} at this moment.")
+        mine = _lock_file(self.log)
+        try: mine = mine and os.path.samestat(os.stat(self.out + CP_LOG), os.fstat(self.log.fileno()))
+        except FileNotFoundError: mine = False              # the other process finished just now and deleted it
+        if not mine: raise VFAError(f"Another process is creating {self.out} at this moment.")
         self.store = opened(self.out + CP_STORE)
         head = self.store.read(HEADER_SIZE); log = self.log.read()
         if log[:len(CP_MAGIC)] != CP_MAGIC[:len(log)]: raise VFAError(f"{self.out + CP_LOG} is not a VFA checkpoint; move it away first.")
@@ -1279,7 +1281,11 @@ class CheckpointWriter(Writer2):
         self.f.close(); self.store.close()                  # Windows cannot rename an open file
         os.replace(made, self.out)
         if made != self.out + CP_STORE: os.remove(self.out + CP_STORE)
-        self.log.close(); os.remove(self.out + CP_LOG)
+        # the log last, and while it is locked: once it is free, it may be another process's log
+        if os.name != "nt": os.remove(self.out + CP_LOG); self.log.close(); return
+        self.log.close()                                    # Windows deletes no open file, so not one in use by another process either
+        try: os.remove(self.out + CP_LOG)
+        except OSError: pass
 
     def release(self):
         f = getattr(self, "f", None); new = f is not None and f is not self.store

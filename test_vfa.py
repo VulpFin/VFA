@@ -939,6 +939,19 @@ def t2_checkpoint(work, corpus):
     check("vfa2 checkpoint deletes an unfinished copy of its own, and nobody else's file", all(got), str(got))
     clean(); cp(*small, die=3); w = V2.CheckpointWriter(str(arc), chunk_size=1 << 17, coder=3, filt=None, level=5, cdc=True); r = cp(*small); w.release()
     check("vfa2 checkpoint: two processes cannot work on one archive", r.returncode != 0 and "Another process" in r.stderr, r.stderr[-300:])
+    # a second process that starts just as the first one deletes its log: it is refused, or keeps its own log
+    clean(); kw = dict(chunk_size=1 << 17, coder=3, filt=None, level=5); w = V2.CheckpointWriter(str(arc), **kw); w.add_file("x", 0o644, 0, b"1"); w.close(); real = os.remove; second = []
+    def remove(p, *a, **k):
+        if str(p).endswith(V2.CP_LOG) and not second:
+            try: second.append(V2.CheckpointWriter(str(arc), **kw))
+            except vx.VFAError as e: second.append(str(e))
+        return real(p, *a, **k)
+    os.remove = remove
+    try: w.commit()
+    finally: os.remove = real
+    check("vfa2 checkpoint: finishing never deletes the log of a process that starts at that moment",
+          len(second) == 1 and ("Another process" in second[0] if isinstance(second[0], str) else pl.exists()), str(second))
+    if second and not isinstance(second[0], str): second[0].release()
     clean(); r = pack("--checkpoint", *small, patch="W.commit = lambda w: (_ for _ in ()).throw(PermissionError(13, 'in use'))"); r2 = cp(*small)
     check("vfa2 checkpoint: an output that cannot be replaced loses no work", "Cannot replace" in r.stderr and r2.returncode == 0 and len(set(made(r2))) == 1 and arc.read_bytes() == want, r.stderr[-300:])
     clean(); r = pack("--checkpoint", *small, patch="n2 = [0]\nreal2 = W._chunk\ndef stop(w, *a):\n    n2[0] += 1\n    if n2[0] > 9: raise KeyboardInterrupt\n    return real2(w, *a)\nW._chunk = stop")
