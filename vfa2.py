@@ -1606,8 +1606,10 @@ class CheckpointWriter(Writer2):
 
     @staticmethod
     def _open_private(path, flags=0):
-        """Open or create a file that only its owner can read: whoever may not read the archive may not read its parts."""
-        return os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT | flags | getattr(os, "O_BINARY", 0), 0o600), "r+b")
+        """Open or create a file that only its owner can read: whoever may not read the archive may not read its parts. So a
+        link that somebody put there is not followed."""
+        if os.path.islink(path): raise VFAError(f"{path} is a link, not a VFA checkpoint; move it away first.")
+        return os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT | flags | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0), 0o600), "r+b")
 
     def _open(self, password, kw):
         opened = self._open_private; self.log = opened(self.out + CP_LOG)
@@ -1680,10 +1682,16 @@ class CheckpointWriter(Writer2):
         return out
 
     def _unpack(self, body: bytes, seq: int) -> Optional[dict]:
+        """The record, or None if it is not one that this class writes."""
         if self.key is not None:
             try: body = _aesgcm(self.key).decrypt(body[:NONCE_LEN], body[NONCE_LEN:], struct.pack("<Q", seq))
             except Exception: return None
-        return json.loads(body.decode("utf-8"))
+        try: r = json.loads(body.decode("utf-8"))
+        except (ValueError, RecursionError): return None
+        if not isinstance(r, dict): return None
+        if seq and "copy" not in r and not (type(r.get("off")) is int and type(r.get("len")) is int and r["off"] >= HEADER_SIZE and r["len"] >= FRAME_SIZE
+                                            and isinstance(r.get("raw"), str) and isinstance(r.get("info"), (dict, type(None)))): return None
+        return r
 
     def _record(self, doc: dict):
         body = json.dumps(doc, separators=(",", ":")).encode("utf-8")
@@ -1717,8 +1725,11 @@ class CheckpointWriter(Writer2):
             r = recs.popleft()
             while self.pending_chunks: self._drain_one()    # the archive's chunks stay in order
             self.store.seek(r["off"]); frame = self.store.read(r["len"]); self.store.seek(self.store_end)
-            if hashlib.sha256(frame).hexdigest() != r["sha"]: self.damaged += 1; continue
-            _, coder, filt, _, _, _, raw_size, _, raw_crc = FRAME.unpack(frame[:FRAME.size]); idx = len(self.chunks)
+            if hashlib.sha256(frame).hexdigest() != r.get("sha"): self.damaged += 1; continue
+            magic, coder, filt, _, _, plen, raw_size, psize, raw_crc = FRAME.unpack(frame[:FRAME.size]); idx = len(self.chunks)
+            # the log may be right about the bytes and still name the wrong ones
+            if magic != CHUNK_MAGIC or (raw_size, raw_crc) != (len(raw), crc32(raw)) \
+                    or len(frame) != FRAME_SIZE + (NONCE_LEN if self.data_key is not None else 0) + plen + psize: self.damaged += 1; continue
             self.chunks.append((self.pos, raw_size, raw_crc, coder, filt)); self.frames.append((r["off"], r["len"]))
             self.hasher.update(frame); self.pos += len(frame); self.reused += 1; self.reused_bytes += raw_size
             if r["info"] is not None: self.routing.append({**r["info"], "chunk": idx})

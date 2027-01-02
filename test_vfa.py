@@ -927,6 +927,17 @@ def t2_checkpoint(work, corpus):
                        ("log start", b0, l0[:20]), ("tail", b0 + b"junk" * 99, l0 + b"junk")):
         ps.write_bytes(b); pl.write_bytes(l); r = cp(*small); res.append((name, r.returncode == 0 and good() and not left() and (arc.read_bytes() == want or name in ("byte", "zeros")), made(r)[1]))
     check("vfa2 checkpoint: damaged or torn checkpoints still give a correct archive", all(x[1] for x in res), str(res))
+    # records whose checksums are right, but not what they say: never a traceback, never a wrong archive
+    recs = [json.loads(x) for x in V2.CheckpointWriter._records(l0)]; one, two = recs[1:3]; res = []; sha = lambda a, n: {"off": a, "len": n, "sha": hashlib.sha256(b0[a:a + n]).hexdigest()}
+    for name, new in (("text", b"hello"), ("deep", b"[" * 100_000), ("number", 5), ("empty", {}), ("offset", {**one, "off": -5}), ("float", {**one, "off": 1.5}), ("info", {**one, "info": 5}), ("no hash", {k: v for k, v in one.items() if k != "sha"}),
+                      ("3 bytes", {**one, **sha(100, 3)}), ("other chunk", {**one, **sha(two["off"], two["len"])}), ("cut frame", {**one, **sha(one["off"], one["len"] - 1)}), ("two frames", {**one, **sha(one["off"], one["len"] + two["len"])})):
+        ps.write_bytes(b0); pl.write_bytes(V2.CP_MAGIC + b"".join(V2.CP_REC.pack(len(x), V2.crc32(x)) + x for x in (y if isinstance(y, bytes) else json.dumps(y).encode() for y in (recs[0], new, *recs[2:]))))
+        r = cp(*small); res.append((name, r.returncode, r.returncode == 0 and good() and arc.read_bytes() == want and not left()))
+    clean(); pl.write_bytes(V2.CP_MAGIC + V2.CP_REC.pack(3, V2.crc32(b"[1]")) + b"[1]"); ps.write_bytes(b0); r = cp(*small); res.append(("settings", r.returncode, r.returncode == 5 and "To start over" in r.stderr))
+    check("vfa2 checkpoint: records that are wrong in themselves are not used", all(x[2] for x in res), str(res))
+    if hasattr(os, "O_NOFOLLOW"):
+        clean(); (top / "other").write_bytes(b""); os.symlink("other", ps); r = cp(*small)
+        check("vfa2 checkpoint does not write through a link", r.returncode != 0 and "is a link" in r.stderr and not (top / "other").stat().st_size, r.stderr[-300:])
     clean(); ps.write_bytes(b"somebody's file"); r = cp(*small)
     check("vfa2 checkpoint does not touch a file of that name that is not its own", r.returncode != 0 and "not a VFA checkpoint" in r.stderr and ps.read_bytes() == b"somebody's file", r.stderr[-300:])
     # the same for the copy made at the end, and for an archive that happens to have the checkpoint's name; one's own copy goes
