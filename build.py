@@ -58,6 +58,27 @@ def run(cmd, **kw):
     print("[build] $", " ".join(str(c) for c in cmd))
     subprocess.check_call(cmd, **kw)
 
+def find_tk_libraries():
+    """Linux: make sure PyInstaller will find the Tcl/Tk libraries of this Python, or stop.
+
+    PyInstaller looks them up with ldd. Some Python builds (recent ones from uv) keep them in their own lib folder,
+    which only the running interpreter knows. PyInstaller then just warns, and the viewer and the installer's wizard
+    are built without Tk and cannot open a window. So that folder is added to LD_LIBRARY_PATH when it is needed."""
+    if not is_linux(): return
+    try: import _tkinter
+    except ImportError as e:
+        raise SystemExit(f"[build] This Python has no working tkinter ({e}); the viewer and the installer need it.\n"
+                         f"        Python in use: {sys.executable}. Install python3-tk, or use a Python from uv.")
+    lib = getattr(_tkinter, "__file__", None)
+    if not lib: return                                          # built into the interpreter
+    def missing():
+        out = subprocess.run(["ldd", lib], capture_output=True, text=True).stdout
+        return [line.split()[0] for line in out.splitlines() if "not found" in line]
+    if missing():
+        old = os.environ.get("LD_LIBRARY_PATH")
+        os.environ["LD_LIBRARY_PATH"] = os.path.join(sys.base_prefix, "lib") + (os.pathsep + old if old else "")
+        if missing(): raise SystemExit(f"[build] {', '.join(missing())} not found, needed by {lib}")
+
 def clean():
     for d in ("build", "dist", "__pycache__"):
         p = ROOT / d
@@ -335,6 +356,7 @@ def main():
     args = ap.parse_args()
 
     check_build_deps()
+    find_tk_libraries()
     ensure_pyinstaller()
 
     # VFA2 codec core (C). Built before PyInstaller so every stub bundles it; see build_vulp.py.
