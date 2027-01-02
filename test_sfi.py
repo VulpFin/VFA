@@ -27,8 +27,19 @@ def same_tree(a, b, ignore=("uninstall", "uninstall.json")):
     fb = {p.relative_to(b).as_posix() for p in b.rglob("*") if p.is_file() and p.name not in ignore}
     return fa == fb and all(filecmp.cmp(a / f, b / f, shallow=False) for f in fa)
 
+def check_path_entry():
+    """What "Add to PATH" adds on Windows: VFA's own installer asks for ".", the install folder."""
+    import sfi_stub as S
+    d = os.path.abspath("some-app")
+    check("path_add '.' is the install folder", S.path_entry(d, ".") == d and S.path_entry(d, "./") == d)
+    check("path_add of a subfolder", S.path_entry(d, "bin") == os.path.join(d, "bin"))
+    for rel in ("..", "bin/../..", os.path.abspath(os.sep)):
+        try: S.path_entry(d, rel); check(f"path_add {rel!r} is refused", False)
+        except S.VFAError: check(f"path_add {rel!r} is refused", True)
+
 def main():
-    if os.name == "nt": print("install tests are POSIX-only; skipping"); return 0
+    check_path_entry()
+    if os.name == "nt": print("the other install tests are POSIX-only; skipping"); return 1 if fails else 0
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="sfi-test-"))
     try:
         app = tmp / "app"; (app / "bin").mkdir(parents=True); (app / "data/sub").mkdir(parents=True); (app / "data/emptydir").mkdir()

@@ -292,6 +292,10 @@ def _broadcast_env():
         ctypes.windll.user32.SendMessageTimeoutW(0xFFFF, 0x001A, 0, "Environment", 0x2, 5000, None)
     except Exception: pass
 
+def path_entry(install_dir: str, rel: str) -> str:
+    """The folder a path_add item means. "." is the install folder itself, which safe_join refuses as an empty path."""
+    return install_dir if os.path.normpath(rel) == "." else vx.safe_join(install_dir, rel)
+
 def win_path_edit(scope: str, entry: str, add: bool) -> bool:
     import winreg
     with _env_key(scope) as k:
@@ -524,7 +528,7 @@ def do_install(c: Container, m: dict, opts: Options, pre: dict, progress=None, c
         if IS_WIN:
             for rel in m.get("path_add", []):
                 try:
-                    ent = vx.safe_join(dest, rel)
+                    ent = path_entry(dest, rel)
                     if win_path_edit(scope, ent, True):
                         rec["path_entries"].append({"scope": scope, "value": ent}); L.info(f"Added to PATH: {ent}")
                 except Exception as e: warnings.append(f"PATH {rel}: {e}")
