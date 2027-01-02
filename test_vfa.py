@@ -3084,6 +3084,16 @@ def t2_fbx(work, quick):
     check(f"vfa2 fbx: C and the reference decode {len(files)} kinds of FBX file exactly", not bad, str(bad[:5]))
     big = fbx_file(20 if quick else 40, quads="mix"); x = V2._encode_fbx_chunk(big, V2.CODER_LZ, None, 9); lz = len(C.lz_encode(big, 9))
     check(f"vfa2 fbx: less than two thirds of vulp-lz -9 on a {len(big):,}-byte mesh ({len(x[4]):,} B vs {lz:,} B)", x[2] == S and len(x[4]) * 3 < lz * 2)
+    # arrays that unpack to a lot, but that no method makes again: not all of them are tried
+    import zlib
+    many = bytearray(b"Kaydara FBX Binary  \0\x1a\0" + struct.pack("<I", 7400)); calls = []; saved = V2._native
+    odd = zlib.compressobj(6); odd = odd.compress(bytes(399_936)) + odd.flush(zlib.Z_SYNC_FLUSH) + odd.compress(bytes(64)) + odd.flush()
+    for _ in range(300): prop = b"i" + struct.pack("<III", 100_000, 1, len(odd)) + odd; many += struct.pack("<IIIB", len(many) + 14 + len(prop), 1, len(prop), 1) + b"X" + prop
+    many = bytes(many + bytes(13))
+    class Count: deflate_find = staticmethod(lambda a, b: calls.append(len(a)) or C.deflate_find(a, b))
+    try: V2._native = Count; s = V2._fbx_split(many)
+    finally: V2._native = saved
+    check("vfa2 fbx: the writer does not unpack without end what it cannot use", not s[0] and calls and sum(calls) <= 2 * V2.scene_limit(len(many)) < 400_000 * 300, f"{len(calls)} arrays tried")
     # 2. damaged payloads and layouts: both decoders accept and refuse the same ones, with the same bytes
     crash = []; disagree = []; stats = {"refused": 0, "identical": 0, "different": 0}; tiny = []
     for kw in (dict(tangents=True, quads="mix"), dict(vertex=True, colour=True), dict(smooth=False, real=False, curves=2)):
