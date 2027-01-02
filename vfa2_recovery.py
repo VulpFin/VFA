@@ -241,8 +241,8 @@ class Survey:
             c = e - vx.PYI_COOKIE_LEN; ends = (e, c) if view[max(0, c):max(0, c) + len(vx.PYI_MAGIC)] != vx.PYI_MAGIC else (c, e)
             back += [x - self.lay.length for x in ends]
         out = list(dict.fromkeys(out + back))
-        # the best guess, for when no block is left that tells
-        self.guess = out.index(next((s for s in front if s in back), next((s for s in back if 0 <= s - end <= MAX_MANIFEST), front[-1])))
+        # the best guess, for when no block is left that tells (up to 7 bytes of padding may precede a signature)
+        self.guess = out.index(next((s for s in front if any(abs(s - x) < 8 for x in back)), next((s for s in back if 0 <= s - end <= MAX_MANIFEST), front[-1])))
         return out
 
     def read_block(self, i, start):
