@@ -977,6 +977,21 @@ def t2_checkpoint(work, corpus):
     if second and not isinstance(second[0], str): second[0].release()
     clean(); r = pack("--checkpoint", *small, patch="W.commit = lambda w: (_ for _ in ()).throw(PermissionError(13, 'in use'))"); r2 = cp(*small)
     check("vfa2 checkpoint: an output that cannot be replaced loses no work", "Cannot replace" in r.stderr and r2.returncode == 0 and len(set(made(r2))) == 1 and arc.read_bytes() == want, r.stderr[-300:])
+    # Windows replaces, opens for writing and deletes no read-only file; elsewhere that is imitated
+    imitate = "" if os.name == "nt" else """import types
+def deny(path):
+    if os.path.exists(path) and not os.stat(path).st_mode & 0o200: vfa.WIN = True; raise PermissionError(13, 'Access is denied', path)
+def first(f, n): return lambda *a, **k: (deny(a[n]), f(*a, **k))[1]
+vfa2.os = types.SimpleNamespace(**{**vars(os), 'name': 'nt', 'open': first(os.open, 0), 'replace': first(os.replace, 1), 'remove': first(os.remove, 0)})
+vfa2._lock_file = lambda f: True
+"""
+    for opts in (small, [*small, "--recovery", "10"]):
+        clean(); pack(*opts, out=top / "plain.bin"); arc.write_bytes(b"old"); arc.chmod(0o444)
+        r = pack("--checkpoint", *opts, patch=imitate); old = arc.read_bytes() == b"old"; kept = left(); arc.chmod(0o644)
+        r2 = pack("--checkpoint", *opts, patch=imitate)
+        check(f"vfa2 checkpoint: a read-only output on Windows is named as such and loses no work{' (--recovery)' if '--recovery' in opts else ''}",
+              r.returncode != 0 and "read-only" in r.stderr and "another program" not in r.stderr and old and len(kept) == 2 and r2.returncode == 0
+              and len(set(made(r2))) == 1 and arc.read_bytes() == (top / "plain.bin").read_bytes() and not left(), f"{kept} {r.stderr[-300:]} {r2.stderr[-300:]}")
     clean(); r = pack("--checkpoint", *small, patch="n2 = [0]\nreal2 = W._chunk\ndef stop(w, *a):\n    n2[0] += 1\n    if n2[0] > 9: raise KeyboardInterrupt\n    return real2(w, *a)\nW._chunk = stop")
     check("vfa2 checkpoint: Ctrl-C says how to go on", r.returncode == 130 and "same command again" in r.stderr and "Traceback" not in r.stderr and len(left()) == 2 and cp(*small).returncode == 0 and arc.read_bytes() == want, r.stderr[-300:])
     # the archive inside the folder being packed: its own files stay out
