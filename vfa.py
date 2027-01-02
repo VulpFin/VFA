@@ -1044,7 +1044,9 @@ def _create_checkpointed(items, args, settings, pw):
                   kdf=(args.kdf_time or 3, args.kdf_mem_kib or 256 * 1024, args.kdf_parallel or 4))
         if args.recovery: w.detach(args.recovery); _add_recovery(w.f, args.recovery)
         try: w.commit()
-        except PermissionError as e: raise SystemExit(f"Cannot replace {args.output} (is it open in another program?): {e}")
+        except PermissionError as e:
+            locked = WIN and os.path.exists(out) and not os.stat(out).st_mode & stat.S_IWRITE     # elsewhere this prevents nothing
+            raise SystemExit(f"Cannot replace {args.output} ({'it is read-only' if locked else 'is it open in another program?'}): {e}")
     except BaseException as e:
         if w is not None:
             w.release(); print(f"vfa: {args.output} is not finished. Run the same command again to continue.", file=sys.stderr)

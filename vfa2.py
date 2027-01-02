@@ -1776,12 +1776,12 @@ class CheckpointWriter(Writer2):
         made = self.out + (CP_NEW if self.f is not self.store else CP_STORE)
         try: old = os.stat(self.out)
         except FileNotFoundError: old = None
-        if old is not None:                                 # as if it had been written over
-            if os.name != "nt":
-                try: os.chown(made, old.st_uid, old.st_gid)
-                except OSError: pass
+        if os.name == "nt": pass                            # the only mode is read-only: the replacement below fails, and so would going on
+        elif old is not None:                               # as if it had been written over
+            try: os.chown(made, old.st_uid, old.st_gid)
+            except OSError: pass
             shutil.copymode(self.out, made)
-        elif os.name != "nt": mask = os.umask(0o077); os.umask(mask); os.chmod(made, 0o666 & ~mask)
+        else: mask = os.umask(0o077); os.umask(mask); os.chmod(made, 0o666 & ~mask)
         self._sync(self.f); self.f.close(); self.store.close()      # Windows cannot rename an open file
         os.replace(made, self.out)
         if made != self.out + CP_STORE: os.remove(self.out + CP_STORE)
