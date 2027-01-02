@@ -57,6 +57,10 @@ vfa c models.vfa ./models --format vfa2 --3mf on
 # create and 6 MB/s to extract. --method cm includes it; older VFA versions cannot extract those models.
 vfa c models.vfa ./models --format vfa2 --ply on
 
+# Binary FBX models: about 40% less than vulp-lz gives, as FBX files are packed inside. About 2 MB/s to create and 4 MB/s to
+# extract. The extracted file is the same byte for byte. --method cm includes it; older VFA versions cannot extract those models.
+vfa c models.vfa ./models --format vfa2 --fbx on
+
 # Add files to an existing archive (VFA1 or VFA2). In VFA2, a path that is already there is replaced.
 vfa a data.vfa ./more
 

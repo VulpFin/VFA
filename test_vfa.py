@@ -9,7 +9,7 @@ VFA correctness harness (VFA1 and VFA2). No pytest needed:
     python test_vfa.py --big            # also the >4 GiB single-file tests (needs ~13 GB free, slow)
     python test_vfa.py --fuzz 5000      # more fuzz cases per archive (default 600)
     python test_vfa.py --only fuzz,ra   # groups: roundtrip,sample,encrypt,append,ra,refuse,paths,fuzz,determinism,sfx,signed,
-                                        #         codec,native,lz,cm,stl,obj,3mf,ply,dedup,checkpoint,recovery,create,big
+                                        #         codec,native,lz,cm,stl,obj,3mf,ply,fbx,dedup,checkpoint,recovery,create,big
 
 What "pass" means:
   roundtrip     every file comes back byte-identical (all methods x solid/non-solid, multi-block, edge-case files)
@@ -1365,7 +1365,8 @@ def t2_native(work, corpus):
                                                 "_lz_encode", "_lz_decode", "_cm_encode", "_cm_decode", "cm_bits",
                                                 "_code_hints", "_segment", "_reference", "_resume", "_in_base", "_drop_replaced",
                                                 "_append", "add_file", "_chunk", "_mesh_part", "_add_stl", "_add_whole", "is_obj", "_obj_decode", "_encode_obj_chunk", "obj_model_bytes", "_mesh_wins",
-                                                "is_3mf", "mf_text_limit", "mf_model_bytes", "is_ply", "mesh_model_bytes", "_mesh_decode", "_array", "_ply_layouts", "_encode_ply_chunk", "_mf_stream", "_mf_decode", "_mf_split", "_encode_3mf_chunk", "stl_triangles", "_stl_encode",
+                                                "is_3mf", "mf_text_limit", "mf_model_bytes", "is_ply", "mesh_model_bytes", "_mesh_decode", "_array", "_ply_layouts", "_encode_ply_chunk", "scene_limit", "scene_model_bytes", "_scene_decode", "is_fbx", "_fbx_sizes", "_fbx_arrays", "_fbx_meshes", "_fbx_split", "_fbx_image", "_encode_fbx_chunk",
+                                                "_mf_stream", "_mf_decode", "_mf_split", "_encode_3mf_chunk", "stl_triangles", "_stl_encode",
                                                 "_stl_decode", "_encode_stl_chunk", "stl_model_bytes"}}
     hits = []
     for fname, funcs in targets.items():
@@ -2759,12 +2760,13 @@ def mesh_layout(n):
     """The layout that vulpcli.c's mesh_layout makes for any n bytes."""
     w = []; off = 0
     if n >= 15000:
-        nv = n // 2 // 28; nf = n // 4 // 15; f = nv * 28; off = f + nf * 15
-        w = [1, 3, 1, 1, 1, 3, nv, 0, 28, 1, 2, 3, nv, 12, 28, 1, 4 | 3 << 8, 4, nv, 24, 28, 1, 3, 3, nf, f, 12, 3 | 5 << 8 | 1 << 12, 2, nf * 3, f + 3, 15, 3]
-    for size, ty in ((16, 1), (16, 8), (2, 2)):
+        nv = n // 2 // 28; nf = n // 4 // 195; f = nv * 28; off = f + nf * 195
+        w = [1, 3, 4, 1, 1, 3, nv, 0, 28, 1, 2, 3, nv, 12, 28, 1, 4 | 3 << 8, 4, nv, 24, 28, 1, 3, 3, nf, f, 192, 3 | 5 << 8 | 1 << 12, 2, nf * 3, f + 3, 195, 3,
+             2 | 1 << 8 | 1 << 14, 3, nf * 3, f + 15, 195, 3, 5, 3, nf * 3, f + 87, 195, 3, 6 | 1 << 8 | 1 << 14, 3, nf * 3, f + 123, 195, 3]
+    for size, ty, role in ((16, 1, 0), (16, 8, 0), (2, 2, 0), (8, 0, 7)):
         rows = (n - off) // 3 // size
         if not rows: break
-        w += [0, ty << 8, 2, rows, off, size, 1]; off += rows * size
+        w += [0, ty << 8 | role, 2, rows, off, size, 1]; off += rows * size
     return struct.pack(f"<{len(w)}I", *w)
 
 def ply_file(n, big=False, real="float", normals=False, uv=False, colour=False, quads="tri", split=False, wedge=False, faces=True, index="int", count="uchar", extra=False, seed=1, tail=b"", eol="\n"):
@@ -2962,6 +2964,201 @@ def t2_ply(work, quick):
         r = vfa("c", work / "ply_no.vfa", "m/b_note.txt", *argv, cwd=top, expect=None)
         check(f"vfa2 ply: '{' '.join(argv)}' is refused", r.returncode != 0 and why in r.stderr + r.stdout, r.stderr[-200:])
 
+def fbx_file(n, ver=7400, quads="tri", real=True, level=1, smooth=True, vertex=False, tangents=False, colour=False, curves=0, seed=1, blob=b"", tail=True):
+    """A binary FBX file with a wavy surface of n by n squares: quads is tri, quad or mix; real: f64 numbers that are not f32;
+    level: zlib level of arrays over 128 bytes (0: none packed); smooth: one normal per point, else per face; vertex: normals
+    per vertex, else per corner."""
+    import math, zlib, _vulp
+    rnd = random.Random(seed); N = n + 1; big = ver >= 7500; norm = lambda v: (lambda l: tuple(x / l for x in v))(math.sqrt(sum(x * x for x in v)) or 1.0)
+    f32 = lambda v: v if real else [struct.unpack("<f", struct.pack("<f", x))[0] for x in v]
+    V = [(x + 0.1 * math.sin(y), y * 1.1, 2 * math.sin(x * 0.7) * math.cos(y * 0.5) + rnd.random() * 0.01) for y in range(N) for x in range(N)]
+    F = []
+    for y in range(n):
+        for x in range(n):
+            a = y * N + x; q = (a, a + 1, a + N + 1, a + N)
+            if quads == "quad" or (quads == "mix" and (x + y) % 3): F.append(q)
+            else: F += [(q[0], q[1], q[2]), (q[0], q[2], q[3])]
+    def cross(u, v): return (u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0])
+    fn = [norm(cross([b - a for a, b in zip(V[f[0]], V[f[1]])], [b - a for a, b in zip(V[f[0]], V[f[2]])])) for f in F]
+    acc = [[0.0] * 3 for _ in V]
+    for f, m in zip(F, fn):
+        for v in f: acc[v] = [a + b for a, b in zip(acc[v], m)]
+    vn = [norm(a) for a in acc]; corner = [v for f in F for v in f]; cn = [vn[v] if smooth else m for f, m in zip(F, fn) for v in f]
+    uv = sorted({(round(V[v][0] / n, 4), round(V[v][1] / n, 4)) for v in corner}); at = {k: i for i, k in enumerate(uv)}
+    ui = [at[round(V[v][0] / n, 4), round(V[v][1] / n, 4)] for v in corner]; seen = set(); edges = []; c = 0
+    for f in F:
+        for j, v in enumerate(f):
+            k = frozenset((v, f[(j + 1) % len(f)]))
+            if k not in seen: seen.add(k); edges.append(c + j)
+        c += len(f)
+    def arr(kind, v):
+        b = struct.pack(f"<{len(v)}{dict(f='f', d='d', i='i', l='q')[kind]}", *v); z = b
+        if level and len(b) >= 128: z = HEADS[level] + c_deflated(_vulp, b, level) + zlib.adler32(b).to_bytes(4, "big")
+        return kind.encode() + struct.pack("<III", len(v), z is not b, len(z)) + z
+    HEADS = {1: b"\x78\x01", 6: b"\x78\x9c", 9: b"\x78\xda", 0: b""}
+    def text(s): return b"S" + struct.pack("<I", len(s)) + s.encode()
+    def num(k): return b"L" + struct.pack("<q", k)
+    def node(name, props=(), kids=()):
+        def make(p):
+            h = 25 if big else 13; body = b"".join(props); q = p + h + len(name) + len(body); out = []
+            for k in kids: b = k(q); out.append(b); q += len(b)
+            if kids: out.append(bytes(h)); q += h
+            return struct.pack("<QQQB" if big else "<IIIB", q, len(props), len(body), len(name)) + name.encode() + body + b"".join(out)
+        return make
+    flat = lambda rows: f32([x for v in rows for x in v]); I = lambda k: b"I" + struct.pack("<i", k)
+    def layer(name, *kids): return node("LayerElement" + name, [I(0)], [node("Version", [I(101)]), node("MappingInformationType", [text("ByPolygonVertex")]), *kids])
+    geo = [node("Vertices", [arr("d", flat(V))]), node("PolygonVertexIndex", [arr("i", [~v if j == len(f) - 1 else v for f in F for j, v in enumerate(f)])]), node("Edges", [arr("i", edges)]),
+           layer("Normal", node("Normals", [arr("d", flat(vn if vertex else cn))]), node("NormalsW", [arr("d", [1.0] * len(corner))]))]
+    if tangents:
+        T = [norm([(x == 0) - m[0] * m[x] for x in range(3)]) for m in cn]; B = [cross(m, k) for m, k in zip(cn, T)]
+        geo += [layer("Binormal", node("Binormals", [arr("d", flat(B))])), layer("Tangent", node("Tangents", [arr("d", flat(T))]))]
+    if colour: geo.append(layer("Color", node("Colors", [arr("d", [0.5, 0.25, 1.0, 1.0] * 2)]), node("ColorIndex", [arr("i", [k // 5 % 2 for k in range(len(corner))])])))
+    geo += [layer("UV", node("UV", [arr("d", flat(uv))]), node("UVIndex", [arr("i", ui)])), layer("Material", node("Materials", [arr("i", [0] * len(F))]))]
+    objs = [node("Geometry", [num(1000), text("Mesh\0\1Geometry"), text("Mesh")], geo), node("Model", [num(2000), text("Model"), text("Mesh")], [node("Shading", [b"C\1"])])]
+    if blob: objs.append(node("Video", [num(3000)], [node("Content", [b"R" + struct.pack("<I", len(blob)) + blob])]))
+    for k in range(curves):
+        keys = 20 + k % 3 * 10; a = rnd.random()
+        objs.append(node("AnimationCurve", [num(5000 + k), text("AnimCurve")], [node("KeyTime", [arr("l", [j * 1539538600 for j in range(keys)])]),
+                    node("KeyValueFloat", [arr("f", [90 * math.sin(a + j * 0.1) for j in range(keys)])]), node("KeyAttrFlags", [arr("i", [24840])]), node("KeyAttrDataFloat", [arr("f", [0.0, 0.0, 9.4, 0.0])])]))
+    out = b"Kaydara FBX Binary  \0\x1a\0" + struct.pack("<I", ver)
+    for k in (node("FBXHeaderExtension", [], [node("FBXVersion", [I(ver)]), node("Creator", [text("test_vfa.py")])]), node("Objects", [], objs),
+              node("Connections", [], [node("C", [text("OO"), num(5000 + k), num(2000)]) for k in range(curves + 2)])): out += k(len(out))
+    return out + bytes(25 if big else 13) + (bytes(range(16)) + bytes(120) + b"\xf8\x5a\x8c\x6a" if tail else b"")
+
+def t2_fbx(work, quick):
+    import vfa2 as V2, vulp_ref as R
+    try: import _vulp as C
+    except ImportError:
+        check("vfa2 fbx: the _vulp C extension is built", False, "not importable"); return
+    rnd = random.Random(88); n = 4 if quick else 8; S = V2.CODER_SCENE
+    def with_ref(f):                                       # with the reference decoders in place of the C ones
+        saved = V2._native; V2._native = R
+        try: return f()
+        finally: V2._native = saved
+    # 1. kinds of FBX file, in C and in the reference; nearly all arrays are described
+    cases = {"plain": {}, "version 7500": dict(ver=7500, quads="quad"), "triangles and quads": dict(quads="mix", real=False), "f32 numbers": dict(real=False, tangents=True), "tangents": dict(tangents=True, quads="mix"),
+             "normals per face": dict(smooth=False), "normals per vertex": dict(vertex=True, colour=True), "nothing packed": dict(level=0, tangents=True), "zlib level 6": dict(level=6), "zlib level 9": dict(level=9, colour=True),
+             "animation": dict(curves=12), "a picture inside": dict(blob=rnd.randbytes(3000)), "no footer": dict(tail=False)}
+    files = {k: fbx_file(n, **v) for k, v in cases.items()}; bad = []; made = {}
+    for nm, d in files.items():
+        arrays, places, plain, flags = V2._fbx_split(d); meshes = list(V2._fbx_meshes(arrays)); image, layout, table = V2._fbx_image(d, arrays, places, plain, meshes)
+        if flags != 1 or len(meshes) != 1 or V2._fbx_sizes(plain, True) != d: bad.append(f"{nm}: flags {flags}, {len(meshes)} meshes")
+        m = C.mesh_encode(image, layout)
+        if m is None: bad.append(f"{nm}: refused"); continue
+        made[nm] = (image, layout, *m)
+        x = V2._encode_fbx_chunk(d, V2.CODER_LZ, None, 5)
+        if x[2] != S: bad.append(f"{nm}: {x[5]}"); continue
+        for label, f in (("C", lambda g: g()), ("reference", with_ref)):
+            try:
+                if f(lambda: V2._scene_decode(x[3], x[4], len(d))) != d: bad.append(f"{nm}: {label}: wrong bytes")
+            except vx.VFAError as ex: bad.append(f"{nm}: {label}: {ex}")
+    check(f"vfa2 fbx: C and the reference decode {len(files)} kinds of FBX file exactly", not bad, str(bad[:5]))
+    big = fbx_file(20 if quick else 40, quads="mix"); x = V2._encode_fbx_chunk(big, V2.CODER_LZ, None, 9); lz = len(C.lz_encode(big, 9))
+    check(f"vfa2 fbx: less than two thirds of vulp-lz -9 on a {len(big):,}-byte mesh ({len(x[4]):,} B vs {lz:,} B)", x[2] == S and len(x[4]) * 3 < lz * 2)
+    # 2. damaged payloads and layouts: both decoders accept and refuse the same ones, with the same bytes
+    crash = []; disagree = []; stats = {"refused": 0, "identical": 0, "different": 0}; tiny = []
+    for kw in (dict(tangents=True, quads="mix"), dict(vertex=True, colour=True), dict(smooth=False, real=False, curves=2)):
+        d = fbx_file(2, **kw); a, pl, pn, _ = V2._fbx_split(d); image, layout, _ = V2._fbx_image(d, a, pl, pn, list(V2._fbx_meshes(a))); tiny.append((image, layout, *C.mesh_encode(image, layout)))
+    for it in range(150 if quick else 900):
+        d, l, e, rest = tiny[it % len(tiny)]; res = []
+        if it % 3: m, how = mutate(e, rnd)
+        else: k = rnd.randrange(len(l)); m = e; l = l[:k] + bytes((rnd.randrange(256) if it % 2 else rnd.randrange(9),)) + l[k + 1:]; how = f"layout byte {k}"
+        for impl in (C, R):
+            try: out = impl.mesh_decode(m, l, rest, len(d)); res.append(out); stats["identical" if out == d else "different"] += 1
+            except ValueError: res.append(None); stats["refused"] += 1
+            except Exception as ex: crash.append((impl.__name__, how, repr(ex))); res.append(None)
+        if res[0] != res[1]: disagree.append((it, how))
+    check(f"vfa2 fbx: corrupted payloads and layouts never crash either decoder {stats}", not crash, str(crash[:3]))
+    check("vfa2 fbx: C and reference decoders agree on corrupted payloads and layouts (accept/refuse and bytes)", not disagree, str(disagree[:5]))
+    # 3. the archive: who gets vulp-scene, every mode round-trips, same bytes for any thread count
+    top = work / "fbx_src"; shutil.rmtree(top, ignore_errors=True); d = top / "m"; d.mkdir(parents=True)
+    big = fbx_file(14, tangents=True, seed=5); mid = fbx_file(5, seed=6, curves=3); assert len(big) > 20_000 and 4096 < len(mid) < 1 << 14, (len(big), len(mid))
+    wrong = fbx_file(7, level=0); k = wrong.index(b"PolygonVertexIndex") + 31; wrong = wrong[:k] + b"\xff\xff\xff\x7f" + wrong[k + 4:]
+    files = {"a_wave.fbx": big, "b_note.txt": b"not a mesh\n" * 900, "c_copy.fbx": big, "d_big.FBX": fbx_file(12, ver=7500, quads="quad", curves=20), "e_mid.fbx": mid, "f_text.fbx": b"; FBX 7.4.0 project file\n" + b"Vertices: *3 { a: 1,2,3 }\n" * 300,
+             "g_index.fbx": wrong, "h_cut.fbx": big[:-9000], "i_tiny.fbx": fbx_file(1), "j_head.fbx": b"Kaydara FBX Binary  \0\x1a\0" + struct.pack("<I", 7400) + b"\xff" * 9000, "k_empty.fbx": b"", "l_wave.bin": fbx_file(6)}
+    for nm, b in files.items(): (d / nm).write_bytes(b)
+    def coder_of(arc):
+        with vx.open_container(str(arc)) as c:
+            c.unlock(None); return {e["path"].split("/")[-1]: {c.chunks[x[0]][3] for x in e["extents"]} for e in c.entries}
+    want = {"a_wave.fbx", "c_copy.fbx", "d_big.FBX", "e_mid.fbx"}; small = {k for k in want if len(files[k]) < 1 << 14}
+    for label, flags, names in (("--method cm", ["--method", "cm"], want), ("--fbx on", ["--fbx", "on"], want), ("--fbx on --solid", ["--fbx", "on", "--solid"], want - small),
+                                ("--fbx on, 16 KiB chunks", ["--fbx", "on", "--chunk-exp", "14"], small), ("--fbx on --no-dedup", ["--fbx", "on", "--no-dedup"], want),
+                                ("default", [], set()), ("--method cm --fbx off", ["--method", "cm", "--fbx", "off"], set())):
+        arc = work / "fbx.vfa"; r = vfa("c", arc, "m", "--format", "vfa2", "--threads", "1", *flags, cwd=top)
+        if not check(f"vfa2 fbx: 'vfa c {label}' creates an archive", r.returncode == 0, r.stderr[-300:]): continue
+        by = coder_of(arc)
+        check(f"vfa2 fbx: {label}: vulp-scene is used for {len(names)} of the files", {k for k, v in by.items() if S in v} == names, str(by))
+        ok, why = extract_cmp(arc, d, work); check(f"vfa2 fbx: {label}: 'vfa t' passes, extracts byte-identically", ok and vfa("t", arc).returncode == 0, why)
+        if names:
+            arc2 = work / "fbx2.vfa"; vfa("c", arc2, "m", "--format", "vfa2", "--threads", "4", *flags, cwd=top)
+            check(f"vfa2 fbx: {label}: 4 threads write the same bytes", arc.read_bytes() == arc2.read_bytes())
+    p = build2(work / "fbx_enc.vfa", [("z/a.fbx", big)], coder=V2.CODER_LZ, filt=None, fbx=True, password=b"pw", kdf=(1, 8192, 1))
+    with vx.open_container(str(p)) as c:
+        c.unlock("pw"); check("vfa2 fbx: encrypted archive", [x[3] for x in c.chunks] == [S] and b"".join(bytes(x) for x in c.iter_entry(next(e for e in c.entries if e["size"]))) == big)
+    # damaged archives and payloads: refused with a VFAError, or the damage did not matter
+    src3 = {"z/a.fbx": mid, "z/b.txt": b"hello " * 300}; res = {"refused": 0, "identical": 0}; bad = []
+    p = build2(work / "fbx_dmg.vfa", list(src3.items()), coder=V2.CODER_LZ, filt=None, fbx=True); arc_b = p.read_bytes(); q = work / "fbx_dmg2.vfa"
+    for k in range(200 if quick else 1000):
+        m, how = mutate(arc_b, rnd); q.write_bytes(m)
+        try:
+            with vx.open_container(str(q)) as c:
+                c.unlock(None); same = all(b"".join(bytes(x) for x in c.iter_entry(e)) == src3[e["path"]] for e in c.entries if e["entry_type"] == vx.ET_FILE)
+            res["identical"] += same
+            if not same: bad.append((how, "wrong output"))
+        except vx.VFAError: res["refused"] += 1
+        except Exception as ex: bad.append((how, repr(ex)))
+    cp, pay = V2._encode_fbx_chunk(mid, V2.CODER_LZ, None, 5)[3:5]; head = V2.SCENE_HEAD.size; nimage, nrest, nlay, count, _ = V2.SCENE_HEAD.unpack_from(pay)
+    info, pos = V2._mf_stream(memoryview(pay), head, nrest + nlay + count * V2.SCENE_PART, False)
+    def remade(info, *h): return V2.SCENE_HEAD.pack(*h) + V2.MF_STREAM.pack(0, 0, len(info)) + info + pay[pos:]
+    assert V2._scene_decode(cp, remade(info, nimage, nrest, nlay, count, 1), len(mid)) == mid
+    for k in range(400 if quick else 3000):                # the last half: the table of parts and the rest, past the outer coder
+        if k % 4 == 0: m, how = mutate(pay, rnd)
+        elif k % 4 == 1: m = pay[:k % head] + bytes((rnd.randrange(256),)) + pay[k % head + 1:]; how = "head"
+        else:
+            i = rnd.randrange(nrest + nlay, len(info)) if k % 4 == 2 else rnd.randrange(nrest); m = remade(info[:i] + bytes((rnd.randrange(256),)) + info[i + 1:], nimage, nrest, nlay, count, 1); how = f"info {i}"
+        try: V2._scene_decode(cp, m, len(mid))
+        except vx.VFAError: res["refused"] += 1
+        except Exception as ex: bad.append((how, repr(ex)))
+    check(f"vfa2 fbx: damaged archives and payloads are refused cleanly, never wrong {res}", not bad and res["refused"], str(bad[:4]))
+    # damaged FBX files are packed without an error, whatever they say
+    bad = []; kept = 0; flat = fbx_file(2, level=0, colour=True, curves=2)
+    for k in range(400 if quick else 3000):
+        x, how = mutate((mid, flat)[k % 2], rnd)
+        if k % 3 == 0: i = rnd.randrange(23, 400); x = mid[:i] + bytes((rnd.randrange(256),)) + mid[i + 1:]; how = f"byte {i}"
+        try:
+            _, _, cid, cp2, pay2, _ = V2._encode_fbx_chunk(x, V2.CODER_LZ, None, 1); kept += cid == S
+            if cid == S and V2._scene_decode(cp2, pay2, len(x)) != x: bad.append((how, "wrong bytes"))
+        except Exception as ex: bad.append((how, repr(ex)))
+    check(f"vfa2 fbx: damaged FBX files are packed without an error and come back exactly ({kept} with vulp-scene)", not bad and kept, str(bad[:4]))
+    # a file that unpacks to too much; memory; appending; the pure-Python fallback; refusals by name
+    x = fbx_file(5, colour=True); arrays = V2._fbx_split(x)[0]
+    check("vfa2 fbx: the writer leaves no more room than the reader allows", sum(a[5] for a in arrays) <= V2.scene_limit(len(x)) and V2.scene_limit(1 << 28) == V2.MESH_MAXRAW)
+    for what, h in (("image", (V2.scene_limit(len(mid)) + 1, nrest, nlay, count, 1)), ("number of parts", (nimage, nrest, nlay, len(mid), 1)), ("flag", (nimage, nrest, nlay, count, 2))):
+        try: V2._scene_decode(cp, remade(info, *h), len(mid)); check(f"vfa2 fbx: an {what} that is out of range is refused", False, "accepted")
+        except vx.VFAError as ex: check(f"vfa2 fbx: bad {what} refused ({ex})", "too much" in str(ex) or "flags" in str(ex), str(ex))
+    import vfa as V
+    large = work / "fbx_large.fbx"
+    with open(large, "wb") as fh: fh.write(mid[:300]); fh.truncate(20 << 20)
+    a = V.build_argparser().parse_args(["c", "x.vfa", "y", "--format", "vfa2", "--fbx", "on", "--threads", "8", "--max-ram-mib", "6000"])
+    n1, n2 = (V._v2_workers(a, list(V.iter_tree([str(x)])), V2.CODER_LZ, 1 << 26) for x in (large, d / "a_wave.fbx")); large.unlink()
+    check("vfa2 fbx: the memory budget covers the largest FBX file", n1 < n2 and (n1 == 1 or n1 * ((128 << 20) + V2.scene_model_bytes(20 << 20, 0)) <= 6000 << 20), f"{n1}, {n2} workers")
+    with vx.open_container(str(p)) as c: c.unlock(None); check("vfa2 fbx: so does the one for unpacking", c._decode_unit_bytes(set()) >= V2.scene_model_bytes(len(mid)) + 2 * len(mid))
+    plain = work / "fbx_app.vfa"; vfa("c", plain, "m/b_note.txt", "--format", "vfa2", cwd=top); vfa("a", plain, "m/d_big.FBX", "--fbx", "on", cwd=top)
+    by = coder_of(plain); check("vfa2 fbx: 'vfa a --fbx on' appends an FBX chunk to an ordinary archive", by["d_big.FBX"] == {S} and by["b_note.txt"] == {V2.CODER_LZ}, str(by))
+    out = work / "fbx_ref_out"; shutil.rmtree(out, ignore_errors=True); with_ref(lambda: open_extract(p, out))
+    check("vfa2 fbx: the pure-Python reference extracts a C-encoded archive", (out / "z/a.fbx").read_bytes() == mid)
+    saved = V2.CODERS.pop(S)
+    try:
+        try: open_extract(p, work / "fbx_old_out"); check("vfa2 refuse: a reader without vulp-scene names the coder", False, "accepted")
+        except vx.VFAError as ex: check("vfa2 refuse: a reader without vulp-scene names the coder", "coder id 8" in str(ex), str(ex))
+    finally: V2.CODERS[S] = saved
+    for params, what in ((b"", "0 bytes"), (b"\x02", "model 2"), (b"\x01\0", "2 bytes")):
+        try: V2._scene_decode(params, pay, len(mid)); check(f"vfa2 fbx: params {what} refused", False, "accepted")
+        except vx.VFAError as ex: check(f"vfa2 fbx: params {what} refused with a reason ({str(ex)[:60]})", "parameters" in str(ex) or "model" in str(ex), str(ex))
+    for argv, why in ((["--format", "vfa2", "--method", "tans", "--fbx", "on"], "--fbx on needs"), (["--format", "vfa1", "--fbx", "on"], "--format vfa2 only")):
+        r = vfa("c", work / "fbx_no.vfa", "m/b_note.txt", *argv, cwd=top, expect=None)
+        check(f"vfa2 fbx: '{' '.join(argv)}' is refused", r.returncode != 0 and why in r.stderr + r.stdout, r.stderr[-200:])
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--format", choices=["vfa1", "vfa2", "all"], default="all")
@@ -2969,7 +3166,7 @@ def main():
     ap.add_argument("--fuzz", type=int, default=None); ap.add_argument("--only"); ap.add_argument("--keep", action="store_true")
     a = ap.parse_args()
     groups = set(a.only.split(",")) if a.only else {"roundtrip", "sample", "encrypt", "append", "ra", "refuse", "paths",
-                                                     "fuzz", "determinism", "sfx", "signed", "codec", "native", "lz", "cm", "stl", "obj", "3mf", "ply", "dedup", "checkpoint", "recovery", "create"}
+                                                     "fuzz", "determinism", "sfx", "signed", "codec", "native", "lz", "cm", "stl", "obj", "3mf", "ply", "fbx", "dedup", "checkpoint", "recovery", "create"}
     if a.big: groups.add("big")
     n = a.fuzz if a.fuzz is not None else (150 if a.quick else 600)
     work = pathlib.Path(tempfile.mkdtemp(prefix="vfa-test-"))
@@ -2989,7 +3186,7 @@ def main():
                  ("signed", lambda c: t_signed(work, c, "vfa2")), ("codec", lambda c: t2_codec(work, c)),
                  ("native", lambda c: t2_native(work, c)), ("lz", lambda c: t2_lz(work, c)),
                  ("cm", lambda c: t2_cm(work, c, a.quick)),
-                 ("stl", lambda c: t2_stl(work, a.quick)), ("obj", lambda c: t2_obj(work, a.quick)), ("3mf", lambda c: t2_3mf(work, a.quick)), ("ply", lambda c: t2_ply(work, a.quick)),
+                 ("stl", lambda c: t2_stl(work, a.quick)), ("obj", lambda c: t2_obj(work, a.quick)), ("3mf", lambda c: t2_3mf(work, a.quick)), ("ply", lambda c: t2_ply(work, a.quick)), ("fbx", lambda c: t2_fbx(work, a.quick)),
                  ("dedup", lambda c: t2_dedup(work, c)), ("checkpoint", lambda c: t2_checkpoint(work, c)), ("recovery", lambda c: t2_recovery(work, c, a.quick)), ("fuzz", lambda c: t2_fuzz(work, n, a.quick)),
                  ("create", lambda c: t_create(work, "vfa2")), ("big", lambda c: t_big(work, "vfa2"))],
     }

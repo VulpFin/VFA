@@ -82,7 +82,7 @@ def create_argv(output: str, fmt: str, level: str, solid=False, models=False, en
     argv = ["c", output, ".", "--format", fmt, *OPTIONS[fmt, level]]
     if solid: argv += ["--solid", "--solid-by", "ext"]
     if fmt == "vfa2" and level != "Store":
-        for o in ("--stl", "--obj", "--3mf", "--ply"): argv += [o, "on" if models else "off"]
+        for o in ("--stl", "--obj", "--3mf", "--ply", "--fbx"): argv += [o, "on" if models else "off"]
     if encrypt: argv.append("--password")
     return argv
 
@@ -250,7 +250,7 @@ class CreateWindow(tk.Toplevel if tk else object):
                              variable=self.solid)).grid(row=4, column=1, columnspan=2, sticky="w", padx=6, pady=(6, 0))
         self.models = tk.BooleanVar()
         self.models_box = keep(ttk.Checkbutton(f, variable=self.models,
-                                               text="Compress 3D models (STL, OBJ, 3MF, PLY) better; VFA 2.0.0a4 and older cannot extract them"))
+                                               text="Compress 3D models (STL, OBJ, 3MF, PLY, FBX) better; VFA 2.0.0a4 and older cannot extract them"))
         self.models_box.grid(row=5, column=1, columnspan=2, sticky="w", padx=6)
         self.encrypt = tk.BooleanVar()
         keep(ttk.Checkbutton(f, text="Encrypt with a password (AES-256)", variable=self.encrypt,

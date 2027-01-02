@@ -35,13 +35,14 @@
 
 #define NIN 7                       /* mixer inputs: six contexts and a bias */
 #define MAXID 64                    /* kinds of integers */
-#define NROLES 8
+#define NROLES 9
+#define NPICK 5                     /* kinds of numbers that pick() codes */
 #define S_SGN (MAXID * 64)          /* mixer weight sets, chosen by the kind of decision */
 #define S_TOP (S_SGN + MAXID)
 #define S_LOW (S_TOP + 4)
 #define S_ROLE (S_LOW + 64)
 #define S_PICK (S_ROLE + NROLES * 150)
-#define S_FACE (S_PICK + 2 * 72)
+#define S_FACE (S_PICK + NPICK * 72)
 #define NSETS (S_FACE + 64)
 #define WALK 64
 #define PROBES 4096                 /* encoder: give up when this many vertices share one hash */
@@ -50,11 +51,12 @@
 #define MAXC 255                    /* corners of a face */
 #define MAXNC 64                    /* numbers per row */
 #define ONE30 ((int64_t)1 << 30)
+#define ONE59 ((int64_t)1 << 59)
 #define UNSET (-100000)
 
 enum { F32, F64, I8, U8, I16, U16, I32, U32, I64 };         /* number types */
 static const uint8_t SIZE[9] = {4, 8, 1, 1, 2, 2, 4, 4, 8};
-enum { GEN, POS, NRM, UV, COL };    /* what an array means: numbers of any kind, positions, normals, ... */
+enum { GEN, POS, NRM, UV, COL, TAN, BIN, TRK, EDG };         /* what an array means (see VFA2.md): numbers of any kind, positions, ... */
 
 static inline int64_t asr64(int64_t x, int k) { return x >= 0 ? x >> k : ~((~x) >> k); }   /* floor(x / 2^k) */
 static inline int32_t asr32(int32_t x, int k) { return x >= 0 ? x >> k : ~((~x) >> k); }
@@ -83,14 +85,15 @@ static inline uint32_t h64(int64_t v) { return hm((uint32_t)(uint64_t)v, (uint32
 
 
 typedef struct {                    /* one array of the layout */
-    int role, ty, be, nc, mb, f32;  /* mb: mantissa bits, 0 for integers; f32: every F64 is exactly an F32 */
+    int role, ty, be, nc, mb, f32, ixd;  /* mb: mantissa bits, 0 for integers; f32: every F64 is exactly an F32 */
     uint32_t n, per; size_t off, step, size;        /* rows come in runs of per, step bytes apart; size of a row */
-    uint32_t eq[8], kh, rh, pc, fmask; int64_t pv[2], ps[3], score[4];
+    uint32_t eq[8], kh, rh, pc, fmask; int64_t pv[2], ps[3], score[8]; int sg, fine, ts[8][4];
     int er[8], le[8], nz[8];        /* how far off predictions were (a bit length, in er 16 times that); signs of zeros */
 } Attr;
-typedef struct { uint32_t nf, arity; int ty, be, cnt; size_t off, gap; } Seg;
+typedef struct { uint32_t nf, arity; int ty, be, cnt, inv; size_t off, gap; } Seg;
                                     /* faces: a count of cnt bytes, then the vertex numbers, then gap other bytes */
 typedef struct { uint32_t to, from, third, onext, oprev, inext, iprev, cor, rto, rfrom; } Edge;
+typedef struct { Attr *a; const Attr *i; int corner; } Src;         /* an array that is done: a row per vertex, or per corner (by i, if there) */
 
 typedef struct {
     int enc, bad, nomem; size_t n;
@@ -100,7 +103,7 @@ typedef struct {
     int tbits, pbits; uint32_t *t; int32_t w[NSETS][NIN]; uint32_t cx[6]; int lastnb;
     int64_t *seen; uint32_t *fol;
     /* the image and its layout */
-    uint8_t *im, *used; const uint8_t *lay; size_t nlay, lp;
+    uint8_t *im, *used; const uint8_t *lay; size_t nlay, lp, next;
     size_t room;                    /* memory that may still be allocated */
     /* the mesh at hand */
     uint32_t nv, nf, nc, np;        /* vertices, faces, corners; points so far */
@@ -109,7 +112,7 @@ typedef struct {
     uint32_t *c2r, *r2c, *prev, *eo, *ei;       /* point -> newest vertex, vertex -> point, vertex -> the one before it there */
     uint32_t *canon, *seenc;        /* encoder: vertex -> first equal one -> point */
     Edge *e; uint32_t ne, ecap, emax, efree;
-    uint32_t p1[3], p2[3], nfaces, lastr, hist, pat, maxr, ah[2];
+    uint32_t p1[3], p2[3], nfaces, lastr, hist, pat, maxr, ah[NPICK];
 } Z;
 
 static void *take(Z *z, size_t count, size_t size, int fill)        /* zeroed or all ones; limited by z->room */
@@ -308,6 +311,47 @@ static int64_t from30(const Attr *a, int64_t v)
     return unfix(a, v, (a->mb == 52 ? 1023 : 127) + 29);
 }
 
+/* Directions in units of 2^-59, for 64-bit numbers */
+static int bias(const Attr *a) { return a->mb == 52 ? 1023 : 127; }
+static int64_t to59(const Attr *a, int64_t x) { return !a->mb ? to30(a, x) * (1 << 29) : expo(a, x) > bias(a) ? 0 : fix(a, x, bias(a)); }
+
+typedef struct { uint64_t hi, lo; } Big;                    /* a 128-bit number, two's complement */
+static Big bigadd(Big s, int64_t a, int64_t b, int minus)   /* s + a * b, or s - a * b */
+{
+    uint64_t x = (uint64_t)abs64(a), y = (uint64_t)abs64(b), x0 = x & NONE, x1 = x >> 32, y0 = y & NONE, y1 = y >> 32, m = x0 * y0, k = x1 * y0 + (m >> 32), l = x0 * y1 + (k & NONE), lo, hi;
+    lo = l << 32 | (m & NONE); hi = x1 * y1 + (k >> 32) + (l >> 32);
+    if (((a < 0) != (b < 0)) != (minus != 0)) { lo = 0 - lo; hi = ~hi + !lo; }
+    s.lo += lo; s.hi += hi + (s.lo < lo);
+    return s;
+}
+static int64_t rest59(int64_t u, int64_t v)                 /* sqrt(1 - u^2 - v^2), or 0 */
+{
+    Big s = {(uint64_t)1 << 54, 0};
+    uint64_t r = 0, q;
+    int i;
+    s = bigadd(bigadd(s, u, u, 1), v, v, 1);
+    if (s.hi >> 63) return 0;
+    for (i = 59; i >= 0; i--) {                             /* r^2 <= s; s holds what is left */
+        Big d;
+        q = r + ((uint64_t)1 << i) / 2;                     /* (r + 2^i)^2 - r^2 = 2^(i+1) (r + 2^(i-1)) */
+        if (i == 0) { d.hi = r >> 63; d.lo = 2 * r + 1; }
+        else { d.lo = q << (i + 1); d.hi = q >> (63 - i); }
+        if (s.hi > d.hi || (s.hi == d.hi && s.lo >= d.lo)) { s.hi -= d.hi + (s.lo < d.lo); s.lo -= d.lo; r += (uint64_t)1 << i; }
+    }
+    return (int64_t)r;
+}
+static void cross59(const int64_t *a, const int64_t *b, int64_t *o)
+{
+    int k;
+    for (k = 0; k < 3; k++) {
+        int x = (k + 1) % 3, y = (k + 2) % 3;
+        Big s = {0, (uint64_t)1 << 58};
+        s = bigadd(bigadd(s, a[x], b[y], 0), a[y], b[x], 1);
+        s.lo = s.hi << 5 | s.lo >> 59;
+        o[k] = s.lo >> 63 ? -(int64_t)(~s.lo) - 1 : (int64_t)s.lo;
+    }
+}
+
 static uint32_t howfar(int64_t d) { int b = bitlen((uint64_t)d); return b < 4 ? 0 : b < 15 ? 1 : b < 21 ? 2 : b < 24 ? 3 : b < 28 ? 4 : 5; }
 
 /* ---- directions, in units of 2^-30, as in vulp_obj.c */
@@ -492,8 +536,8 @@ static int64_t guess(const Attr *a, int64_t x, int64_t y, int64_t w, uint32_t ki
 
 /* Row r, predicted from the rows f: A, B, C and another one that is often equal (or NONE). kind: 0 halfway between A
  * and B, 1 across the edge A-B from C, 2 at A, 3 the fourth corner of the parallelogram A C B. geo: a predicted
- * direction, or NULL. whole: first ask whether the whole row is a repeat. */
-static void row(Z *z, Attr *a, uint32_t r, const uint32_t *f, uint32_t kind, const int64_t *geo, int whole)
+ * direction, or NULL; fine: the same in units of 2^-59, or NULL. whole: first ask whether the whole row is a repeat. */
+static void row2(Z *z, Attr *a, uint32_t r, const uint32_t *f, uint32_t kind, const int64_t *geo, const int64_t *fine, int whole)
 {
     static const int T5[5] = {0, 1, 2, 3, 4}, T1[1] = {5};
     uint32_t rf[5];
@@ -518,18 +562,24 @@ static void row(Z *z, Attr *a, uint32_t r, const uint32_t *f, uint32_t kind, con
     for (k = 0; k < a->nc && !z->bad; k++) {
         int64_t alt[4], g;
         int na = 1;
-        i = geo ? o[k] : k;
+        i = geo && k < 3 ? o[k] : k;
         alt[0] = f[0] != NONE ? load(z, a, q[0] + (size_t)i * s) : 0;
-        if (geo) {
+        if (geo && k < 3) {
             g = geo[i];
-            if (k == 2) {
-                int64_t u = to30(a, load(z, a, p + (size_t)o[0] * s)), v = to30(a, load(z, a, p + (size_t)o[1] * s));
-                if (abs64(u) <= ONE30 && abs64(v) <= ONE30 && u * u + v * v < ONE30 * ONE30) {
-                    u = (int64_t)isqrt64((uint64_t)(ONE30 * ONE30 - u * u - v * v));
-                    g = g < 0 ? -u : u;
+            if (fine) g = unfix(a, fine[i], bias(a));
+            else if (k == 2 && a->fine && a->mb == 52) {
+                int64_t u = to59(a, load(z, a, p + (size_t)o[0] * s)), v = to59(a, load(z, a, p + (size_t)o[1] * s));
+                u = rest59(u, v); g = unfix(a, g < 0 ? -u : u, bias(a));
+            } else {
+                if (k == 2) {
+                    int64_t u = to30(a, load(z, a, p + (size_t)o[0] * s)), v = to30(a, load(z, a, p + (size_t)o[1] * s));
+                    if (abs64(u) <= ONE30 && abs64(v) <= ONE30 && u * u + v * v < ONE30 * ONE30) {
+                        u = (int64_t)isqrt64((uint64_t)(ONE30 * ONE30 - u * u - v * v));
+                        g = g < 0 ? -u : u;
+                    }
                 }
+                g = from30(a, g);
             }
-            g = from30(a, g);
         } else {
             int64_t b = f[1] != NONE ? load(z, a, q[1] + (size_t)i * s) : alt[0], c = f[2] != NONE ? load(z, a, q[2] + (size_t)i * s) : b;
             if (f[1] != NONE) alt[na++] = b;
@@ -540,6 +590,8 @@ static void row(Z *z, Attr *a, uint32_t r, const uint32_t *f, uint32_t kind, con
         value(z, a, p + (size_t)i * s, i, alt, na, g, kind);
     }
 }
+static void row(Z *z, Attr *a, uint32_t r, const uint32_t *f, uint32_t kind, const int64_t *geo, int whole) { row2(z, a, r, f, kind, geo, NULL, whole); }
+
 
 /* ---- the layout */
 
@@ -565,11 +617,16 @@ static int array(Z *z, Attr *a, uint32_t rows)
     uint32_t w = word(z), i, all;
     memset(a, 0, sizeof *a);
     a->role = (int)(w & 255); a->ty = (int)(w >> 8 & 15); a->be = (int)(w >> 12 & 1);
-    w >>= 13;
+    a->ixd = (int)(w >> 13 & 1); a->fine = (int)(w >> 14 & 1); w >>= 15;
+                                                            /* ixd: each corner names a row; an array with the numbers follows. fine: unit vectors in full precision */
     a->nc = (int)(i = word(z)); a->n = word(z); a->off = word(z); a->step = word(z); a->per = word(z);
-    if (z->bad || w || a->role > COL || a->ty > I64 || i < 1 || i > MAXNC || !a->n || a->n > z->n || !a->per || (rows && a->n != rows)
-        || (a->role == NRM && (a->nc != 3 || a->ty > U16)) || (a->role == POS && (a->nc != 3 || a->ty > F64))) { z->bad = 1; return 0; }
+    if (z->bad || w || a->role > EDG || a->ty > I64 || i < 1 || i > MAXNC || !a->n || a->n > z->n || !a->per || (rows && a->n != rows)
+        || ((a->role == NRM || a->role == BIN) && (a->nc != 3 || a->ty > U16)) || (a->role == TAN && (a->nc < 3 || a->nc > 4 || a->ty > U16))
+        || (a->role == TRK && (a->ty > F64)) || (a->role == EDG && (a->nc != 1 || a->ty != I32 || a->ixd)) || (a->role == POS && (a->nc != 3 || a->ty > F64))) { z->bad = 1; return 0; }
     a->size = (size_t)a->nc * SIZE[a->ty]; a->mb = a->ty == F32 ? 23 : a->ty == F64 ? 52 : 0;
+    if (!a->step) a->step = a->size * a->per;
+    if (a->off == NONE) a->off = z->next;                    /* right after the array before it in the layout */
+    z->next = a->off + (size_t)a->nc * a->n * SIZE[a->ty];
     all = (a->n - 1) / a->per + 1;                          /* runs; the last one may be shorter */
     if (a->per > z->n / a->size || (uint64_t)(all - 1) * a->step > z->n) { z->bad = 1; return 0; }
     for (i = 0; i < all; i++) if (!claim(z, a->off + (size_t)i * a->step, (i + 1 < all ? a->per : a->n - i * a->per) * a->size)) return 0;
@@ -590,6 +647,39 @@ static void begin(Z *z, Attr *a)                            /* just before the f
     }
     z->cx[0] = 999; a->f32 = bit_(z, a->f32, 1, S_FACE + 60);
     if (a->f32) a->mb = 23;
+}
+
+/* A track: numbers over time, predicted along a line or a curve through the rows before, whichever has worked best */
+static void track(Z *z, Attr *a)
+{
+    static const int TY[3] = {1, 4, 2};
+    uint32_t r, h, f[3];
+    int i, k;
+    begin(z, a);
+    for (r = 0; r < a->n && !z->bad; r++) {
+        size_t p = at(a, r), s = SIZE[a->ty];
+        f[0] = f[1] = f[2] = NONE; a->pc = 0;
+        if (r) {
+            h = hm(row_hash(z, a, r - 1), r > 1 ? row_hash(z, a, r - 2) : 0) >> 16 & a->fmask;
+            f[0] = r - 1; f[1] = z->fol[h]; if (r > 1) f[2] = r - 2;
+            z->fol[h] = r;
+            if (a->nc > 1 && row_hit(z, a, r, f, TY, 3, 2, NULL)) continue;
+        }
+        for (i = 0; i < a->nc && !z->bad; i++) {
+            int64_t v[3], alt[2], g[4], x, y, w;
+            int *ts = a->ts[i & 7], best = 0, na = 1, E = 1, e;
+            for (k = 0; k < 3; k++) { v[k] = r > (uint32_t)k ? load(z, a, at(a, r - 1 - (uint32_t)k) + (size_t)i * s) : k ? v[k - 1] : 0; e = expo(a, v[k]); if (e > E) E = e; }
+            x = fix(a, v[0], E); y = fix(a, v[1], E); w = fix(a, v[2], E);
+            g[0] = v[0]; g[1] = unfix(a, x + asr64(x - y, 1), E); g[2] = unfix(a, 2 * x - y, E); g[3] = unfix(a, 3 * x - 3 * y + w, E);
+            for (k = 1; k < 4; k++) if (ts[k] < ts[best]) best = k;
+            alt[0] = v[0];
+            if (a->nc > 1) { if (r > 1) alt[na++] = v[1]; }
+            else if (f[1] != NONE) alt[na++] = load(z, a, at(a, f[1]));
+            value(z, a, p + (size_t)i * s, i, alt, na, g[best], (uint32_t)best);
+            x = load(z, a, p + (size_t)i * s);
+            for (k = 0; k < 4; k++) ts[k] += asr32((off_by(a, x, g[k]) - step_(a, x) + 12) * 16 - ts[k], 2);
+        }
+    }
 }
 
 static void table(Z *z, Attr *a)
@@ -673,7 +763,7 @@ static uint32_t pick(Z *z, int g, uint32_t want, const uint32_t *cd, const int *
         dn[nd++] = cd[k];
     }
     *ah = *ah << 3 | 7;
-    d = (int64_t)from + num(z, (int64_t)want - (int64_t)from, 50 + (uint32_t)g, (uint32_t)z->lastnb, (uint32_t)ct[0], 0);
+    d = (int64_t)from + num(z, (int64_t)want - (int64_t)from, (g < 2 ? 50 : 55) + (uint32_t)g, (uint32_t)z->lastnb, (uint32_t)ct[0], 0);
     if (d < 0 || d >= (int64_t)lim) { z->bad = 1; d = 0; }
     return (uint32_t)d;
 }
@@ -807,8 +897,8 @@ static int64_t add61(int64_t a, int64_t b)                   /* a + b, kept with
 }
 
 /* Sums of the normals of the faces around each vertex: weighted by the angle there (sum[0..2]), equally ([3..5]) and by
- * area ([6..8]); and around each point, by the angle */
-static void sums(Z *z, const Attr *P, int64_t *sum, int64_t *psum)
+ * area ([6..8]); and around each point. fn: the normal of each face, or NULL */
+static void sums(Z *z, const Attr *P, int64_t *sum, int64_t *psum, int64_t *fn, int64_t *ang)
 {
     uint32_t c0 = 0, i, j, fi;
     int64_t u[MAXC][3], N[3], c[3], nn[3], a[3], b[3];
@@ -827,82 +917,271 @@ static void sums(Z *z, const Attr *P, int64_t *sum, int64_t *psum)
         N[0] = N[1] = N[2] = 0;
         for (j = 1; j + 1 < n; j++) { cross(u[j], u[j + 1], c); for (k = 0; k < 3; k++) N[k] += c[k]; }
         unit(N, nn);
+        if (fn) memcpy(fn + (size_t)fi * 3, nn, 24);
         sh = 2 * (G + 39 - E - t);
         for (k = 0; k < 3; k++) N[k] = sh > 62 ? 0 : asr64(N[k], sh);
         for (j = 0; j < n; j++) {
-            int64_t w, *s = sum + (size_t)f[j] * 9, *v = psum + (size_t)z->r2c[f[j]] * 3;
+            int64_t w, *s = sum + (size_t)f[j] * 9, *v = psum + (size_t)z->r2c[f[j]] * 9;
             for (k = 0; k < 3; k++) { a[k] = u[(j + 1) % n][k] - u[j][k]; b[k] = u[(j + n - 1) % n][k] - u[j][k]; }
             w = angle(a, b);
-            for (k = 0; k < 3; k++) { c[k] = asr64(nn[k] * w, 30); s[k] += c[k]; s[3 + k] += nn[k]; s[6 + k] = add61(s[6 + k], N[k]); v[k] += c[k]; }
+            if (ang) ang[c0 - n + j] = w;
+            for (k = 0; k < 3; k++) { c[k] = asr64(nn[k] * w, 30); s[k] += c[k]; s[3 + k] += nn[k]; s[6 + k] = add61(s[6 + k], N[k]); v[k] += c[k]; v[3 + k] += nn[k]; v[6 + k] = add61(v[6 + k], N[k]); }
         }
+    }
+}
+
+static void score(const Z *z, Attr *a, uint32_t r, int64_t pr[][3], int n)        /* which predictions have been the best lately */
+{
+    int w, k;
+    for (w = 0; w < n; w++) {
+        int64_t e = 0;
+        for (k = 0; k < 3; k++) e += abs64(to30(a, load(z, a, at(a, r) + (size_t)k * SIZE[a->ty])) - pr[w][k]);
+        a->score[w] += asr64((e > 2 * ONE30 ? 2 * ONE30 : e) - a->score[w], 3);
     }
 }
 
 static void normals(Z *z, Attr *a, const int64_t *sum, const int64_t *psum)
 {
     uint32_t i;
-    int w, k;
+    int w;
     for (i = 0; i < z->nord && !z->bad; i++) {
         uint32_t v = z->order[i], *R = z->ref + (size_t)v * 5;
-        int64_t pr[4][3], e;
+        int64_t pr[4][3];
         int best = 0;
-        for (w = 0; w < 4; w++) { unit(w < 3 ? sum + (size_t)v * 9 + w * 3 : z->r2c[v] != NONE ? psum + (size_t)z->r2c[v] * 3 : sum + (size_t)v * 9, pr[w]); if (a->score[w] < a->score[best]) best = w; }
+        for (w = 0; w < 4; w++) { unit(w < 3 ? sum + (size_t)v * 9 + w * 3 : z->r2c[v] != NONE ? psum + (size_t)z->r2c[v] * 9 : sum + (size_t)v * 9, pr[w]); if (a->score[w] < a->score[best]) best = w; }
         row(z, a, v, R, R[4], pr[best], 1);
-        for (w = 0; w < 4; w++) {                           /* which weights have been the best lately */
-            for (k = 0, e = 0; k < 3; k++) e += abs64(to30(a, load(z, a, at(a, v) + (size_t)k * SIZE[a->ty])) - pr[w][k]);
-            a->score[w] += asr64((e > 2 * ONE30 ? 2 * ONE30 : e) - a->score[w], 3);
-        }
+        score(z, a, v, pr, 4);
     }
 }
 
-/* An array with a row per corner: predicted from the corners before, and from the face across the edge */
-static void corners(Z *z, Attr *a)
+/* ---- tangents: along the first texture coordinate, at right angles to the normal */
+
+static uint32_t src(const Z *z, const Src *s, uint32_t c, uint32_t v)       /* the row of s at corner c, or of vertex v if c is NONE */
 {
-    uint32_t *last = (uint32_t *)take(z, z->nv, 4, 255), c;
-    begin(z, a);
-    for (c = 0; c < z->nc && !z->bad; c++) {
-        uint32_t j = z->cj[c], n = z->cn[c], c0 = c - j, v = z->ix[c], t = z->twin[c], R[4], kind = 2;
-        R[0] = c ? c - 1 : NONE; R[1] = c > 1 ? c - 2 : NONE; R[2] = NONE; R[3] = last[v];
-        if (t != NONE && nx(z, t) < c) R[3] = nx(z, t);     /* this corner, as the face across the next edge has it */
-        else if ((t = z->twin[pv(z, c)]) != NONE && t < c) R[3] = t;
-        if (j > 1 && j == n - 1) {
-            R[1] = c0; kind = 0;
-            if (n == 4) { R[2] = c0 + 1; kind = 3; }
-            else if (n == 3 && (t = z->twin[c0]) != NONE && z->cn[t] == 3) {
-                uint32_t x = nx(z, t), y = nx(z, x);
-                if (x < c0 && y < c0 && t < c0 && same(z, a, t, c0 + 1) && same(z, a, x, c0)) { R[2] = y; kind = 1; }
-            }
+    if (!s->a || (s->corner && c == NONE)) return NONE;
+    return !s->corner ? v : s->i ? (uint32_t)rd(z->im + at(s->i, c), SIZE[s->i->ty], s->i->be) : c;
+}
+
+static void dir(const Z *z, const Attr *a, uint32_t r, int64_t *o)          /* row r as a direction, or 0 */
+{
+    int k;
+    o[0] = o[1] = o[2] = 0;
+    if (r == NONE) return;
+    for (k = 0; k < 3; k++) o[k] = to30(a, load(z, a, at(a, r) + (size_t)k * SIZE[a->ty]));
+    for (k = 0; k < 3; k++) if (abs64(o[k]) > ONE30 + ONE30 / 2) o[0] = o[1] = o[2] = 0;
+}
+
+static void flat(const int64_t *t, const int64_t *n, int sg, int64_t *o)    /* the part of t that is at right angles to n, as a unit vector */
+{
+    int64_t d = asr64(asr64(t[0] * n[0], 2) + asr64(t[1] * n[1], 2) + asr64(t[2] * n[2], 2), 28), v[3];
+    int k;
+    for (k = 0; k < 3; k++) v[k] = t[k] - (abs64(d) >> 31 ? 0 : asr64(n[k] * d, 30));
+    unit(v, o);
+    if (sg < 0) for (k = 0; k < 3; k++) o[k] = -o[k];
+}
+
+/* The direction in which the first texture coordinate grows, for each face (ft) and summed up around each vertex (vt) */
+static void tangents(Z *z, const Attr *P, const Src *U, int64_t *ft, int64_t *vt)
+{
+    uint32_t c0 = 0, fi;
+    int i, k;
+    for (fi = 0; fi < z->nf; fi++) {
+        uint32_t n = z->cn[c0], c[3], *f = z->ix + c0;
+        int64_t u[3][3], w[2][2], N[3], *o = ft + (size_t)fi * 3;
+        int E = 1, e, t;
+        for (i = 0; i < 3; i++) for (k = 0; k < 3; k++) { u[i][k] = load(z, P, at(P, f[i]) + (size_t)k * SIZE[P->ty]); e = expo(P, u[i][k]); if (e > E) E = e; }
+        for (i = 0; i < 3; i++) for (k = 0; k < 3; k++) u[i][k] = fix(P, u[i][k], E);
+        for (i = 2; i >= 0; i--) for (k = 0; k < 3; k++) u[i][k] -= u[0][k];
+        t = top(u[1]); e = top(u[2]); t = (e > t ? e : t) - 29;
+        for (i = 1; i < 3; i++) for (k = 0; k < 3; k++) u[i][k] = scale(u[i][k], t);
+        for (i = 0; i < 3; i++) c[i] = src(z, U, c0 + (uint32_t)i, f[i]);
+        for (k = 0; k < 2; k++) {                           /* how both texture coordinates change along two edges */
+            for (E = 1, i = 0; i < 3; i++) { N[i] = load(z, U->a, at(U->a, c[i]) + (size_t)k * SIZE[U->a->ty]); e = expo(U->a, N[i]); if (e > E) E = e; }
+            for (i = 0; i < 3; i++) N[i] = fix(U->a, N[i], E);
+            N[1] -= N[0]; N[2] -= N[0]; N[0] = 0;
+            e = top(N) - 29;
+            w[k][0] = scale(N[1], e); w[k][1] = scale(N[2], e);
         }
-        row(z, a, c, R, kind, NULL, 1);
-        last[v] = c;
+        e = w[0][0] * w[1][1] < w[0][1] * w[1][0] ? -1 : 1;
+        for (k = 0; k < 3; k++) N[k] = e * (u[1][k] * w[1][1] - u[2][k] * w[1][0]);
+        unit(N, o);
+        for (i = 0; i < (int)n; i++) for (k = 0; k < 3; k++) vt[(size_t)f[i] * 3 + k] += asr64(o[k], 4);
+        c0 += n;
     }
-    free(last);
-    if (last) z->room += (size_t)z->nv * 4;
+}
+
+/* Row r of a, a tangent or binormal, at corner c (of face f; or NONE) and vertex v */
+static void side(Z *z, Attr *a, uint32_t r, const uint32_t *R, uint32_t kind, const Src *S, const int64_t *ft, const int64_t *vt, uint32_t c, uint32_t f, uint32_t v)
+{
+    static const int64_t zero[3] = {0, 0, 0};
+    uint32_t rn = src(z, &S[0], c, v), rt = src(z, &S[1], c, v);
+    int64_t n[3], t[3], pr[4][3], fine[3], d = 0;
+    int k, best = 0;
+    if (!a->sg) a->sg = 1;
+    if (a->role == BIN && rn != NONE && rt != NONE) {       /* normal x tangent, or the opposite */
+        int64_t x[3], y[3];
+        for (k = 0; k < 3; k++) { x[k] = to59(S[0].a, load(z, S[0].a, at(S[0].a, rn) + (size_t)k * SIZE[S[0].a->ty])); y[k] = to59(S[1].a, load(z, S[1].a, at(S[1].a, rt) + (size_t)k * SIZE[S[1].a->ty])); }
+        cross59(x, y, fine);
+        for (k = 0; k < 3; k++) { if (a->sg < 0) fine[k] = -fine[k]; t[k] = asr64(fine[k], 29); if (abs64(t[k]) >> 31) t[k] = 0; }
+        row2(z, a, r, R, kind, t, a->mb ? fine : NULL, 1);
+    } else {
+        dir(z, S[0].a, rn, n);
+        unit(vt ? vt + (size_t)v * 3 : zero, t); flat(t, n, a->sg, pr[0]);
+        flat(ft && f != NONE ? ft + (size_t)f * 3 : zero, n, a->sg, pr[1]);
+        dir(z, a, R[3] != NONE ? R[3] : R[1], t); flat(t, n, 1, pr[2]);
+        dir(z, a, R[0], t); flat(t, n, 1, pr[3]);
+        for (k = 1; k < 4; k++) if (a->score[k] < a->score[best]) best = k;
+        row2(z, a, r, R, kind, pr[best], NULL, 1);
+        score(z, a, r, pr, 4);
+        memcpy(t, pr[f != NONE], sizeof t);
+    }
+    dir(z, a, r, n);
+    for (k = 0; k < 3; k++) d += asr64(t[k] * n[k], 2);
+    if (d < 0) a->sg = -a->sg;
+}
+
+/* The normal of a smooth part of the surface at corner c: of its face and those after it on both sides, up to an edge whose
+ * faces differ by more than an angle with the cosine lim. Equally weighted (o[0]) and by angle (o[1]) */
+static void fan(const Z *z, const int64_t *fn, const int64_t *ang, const uint32_t *cf, uint32_t c, int64_t lim, int64_t (*o)[3])
+{
+    int64_t s[2][3];
+    int way, i, k;
+    for (k = 0; k < 3; k++) { s[0][k] = fn[(size_t)cf[c] * 3 + k]; s[1][k] = asr64(s[0][k] * ang[c], 30); }
+    for (way = 0; way < 2; way++) {
+        uint32_t u = c, m;
+        for (i = 0; i < WALK; i++) {
+            const int64_t *A = fn + (size_t)cf[u] * 3, *B;
+            int64_t d = 0;
+            m = z->twin[way ? u : pv(z, u)];
+            if (m == NONE) break;
+            if (way) m = nx(z, m);
+            if (m == c) { way = 2; break; }                 /* all the way round */
+            B = fn + (size_t)cf[m] * 3;
+            for (k = 0; k < 3; k++) d += asr64(A[k] * B[k], 30);
+            if (d < lim) break;
+            for (k = 0; k < 3; k++) { s[0][k] += B[k]; s[1][k] += asr64(B[k] * ang[m], 30); }
+            u = m;
+        }
+    }
+    unit(s[0], o[0]); unit(s[1], o[1]);
+}
+
+/* An array with a row per corner, or (I) one where each corner names a row: predicted from the corners before, and from
+ * the face across the edge; normals from the shape */
+static void corners(Z *z, Attr *a, const Attr *I, const int64_t *fn, const int64_t *ang, const uint32_t *cf, const int64_t *psum, const Src *S, const int64_t *ft, const int64_t *vt)
+{
+    const int role = a->role;
+    uint32_t *last = (uint32_t *)take(z, z->nv, 4, 255), *last2 = NULL, *x = NULL, c, top_ = 0, f = 0, i;
+    uint8_t *done = NULL;
+    int g = a->role == UV ? 2 : a->role == NRM ? 3 : 4, k;
+    if (I) { last2 = (uint32_t *)take(z, z->nv, 4, 255); x = (uint32_t *)take(z, z->nc, 4, 0); done = (uint8_t *)take(z, a->n, 1, 0); }
+    begin(z, a);
+#define ROW(c) (x ? x[c] : (c))
+    for (c = 0; c < z->nc && !z->bad; c++) {
+        uint32_t j = z->cj[c], n = z->cn[c], c0 = c - j, v = z->ix[c], t = z->twin[c], q = z->twin[pv(z, c)], R[4], kind = 2, r = c, t1 = NONE, t2 = NONE;
+        int fresh = 1;
+        if (t != NONE && nx(z, t) < c) t1 = ROW(nx(z, t));  /* this corner, as the faces across its two edges have it */
+        if (q != NONE && q < c) t2 = ROW(q);
+        R[0] = c ? ROW(c - 1) : NONE; R[1] = c > 1 ? ROW(c - 2) : NONE; R[2] = NONE; R[3] = t1 != NONE ? t1 : t2 != NONE ? t2 : last[v];
+        if (x) {
+            static const int CT[7] = {0, 1, 2, 3, 4, 5, 6};
+            uint32_t cd[7];
+            cd[0] = t1; cd[1] = t2; cd[2] = last[v]; cd[3] = top_; cd[4] = R[0]; cd[5] = R[0] == NONE ? NONE : R[0] + 1; cd[6] = last2[v];
+            if (z->enc) { r = (uint32_t)rd(z->im + at(I, c), SIZE[I->ty], I->be); if (r >= a->n) { z->bad = 1; break; } }
+            r = pick(z, g, r, cd, CT, 7, R[0] == NONE ? 0 : R[0], a->n, (uint32_t)((t1 != NONE) + 2 * (t2 != NONE) + 4 * (t1 == t2) + 8 * (last[v] != NONE)
+                     + 16 * (last[v] == t1) + 32 * (R[0] == t1 || R[0] == t2) + 64 * (j == 0)));
+            if (!z->enc) { if (SIZE[I->ty] < 4 && r >> (8 * SIZE[I->ty])) { z->bad = 1; break; } wr(z->im + at(I, c), SIZE[I->ty], I->be, r); }
+            x[c] = r; fresh = !done[r]; done[r] = 1;
+            if (r >= top_) top_ = r + 1;
+            R[3] = last[v];
+        }
+        if (fresh) {
+            if (j > 1 && j == n - 1) {
+                R[1] = ROW(c0); kind = 0;
+                if (n == 4) { R[2] = ROW(c0 + 1); kind = 3; }
+                else if (n == 3 && (t = z->twin[c0]) != NONE && z->cn[t] == 3) {
+                    uint32_t y = nx(z, t), w = nx(z, y);
+                    if (y < c0 && w < c0 && t < c0 && same(z, a, ROW(t), ROW(c0 + 1)) && same(z, a, ROW(y), ROW(c0))) { R[2] = ROW(w); kind = 1; }
+                }
+            }
+            if (x) for (k = 0; k < 4; k++) if (R[k] == r) R[k] = NONE;
+            if (a->role == NRM) {
+                int64_t pr[8][3];
+                int best = 0;
+                memcpy(pr[0], fn + (size_t)cf[c] * 3, 24);
+                for (k = 0; k < 3; k++) unit(psum + (size_t)z->r2c[v] * 9 + k * 3, pr[k + 1]);
+                fan(z, fn, ang, cf, c, 929887697, &pr[4]);   /* faces at less than 30 degrees, and 60 */
+                fan(z, fn, ang, cf, c, ONE30 / 2, &pr[6]);
+                for (k = 1; k < 8; k++) if (a->score[k] < a->score[best]) best = k;
+                if (!x) { if (t1 != NONE) R[2] = t1; if (t2 != NONE) R[1] = t2; R[3] = last[v]; }
+                row(z, a, r, R, kind, pr[best], 1);
+                score(z, a, r, pr, 8);
+            } else if (a->role == TAN || a->role == BIN) {
+                if (!x) { if (t1 != NONE) R[2] = t1; if (t2 != NONE) R[1] = t2; R[3] = last[v]; }
+                side(z, a, r, R, kind, S, ft, vt, c, f, v);
+            } else row(z, a, r, R, kind, NULL, 1);
+        }
+        if (last[v] != r) { if (x) last2[v] = last[v]; last[v] = r; }
+        if (j == n - 1) f++;
+    }
+#undef ROW
+    if (x && !z->bad) {                                     /* rows that no corner names */
+        uint32_t R[4] = {NONE, NONE, NONE, NONE};
+        if (a->role == NRM || a->role == TAN || a->role == BIN) a->role = GEN;
+        for (i = 0; i < a->n && !z->bad; i++) if (!done[i]) { row(z, a, i, R, 2, NULL, a->nc > 1); R[0] = i; }
+        a->role = role;
+    }
+    free(last); free(last2); free(x); free(done);
+    if (!z->bad) z->room += (size_t)z->nv * 4 + (x ? (size_t)z->nv * 4 + (size_t)z->nc * 4 + a->n : 0);
+}
+
+/* The corners that start an edge which no face before has: a list that FBX files hold, in this order */
+static void edges(Z *z, Attr *a)
+{
+    uint32_t r, c = 0, h = 0, *cx = z->cx;
+    for (r = 0; r < a->n && !z->bad; r++) {
+        int64_t want = z->enc ? load(z, a, at(a, r)) : 0;
+        while (c < z->nc && z->twin[c] < c) c++;
+        cx[0] = hm(90, h & 255); cx[1] = hm(91, h & 3);
+        h = h << 1 | (uint32_t)bit_(z, want == (int64_t)c, 2, S_FACE + 62);
+        if (!(h & 1)) want = (int64_t)c + num(z, want - (int64_t)c, 60, (uint32_t)z->lastnb, 0, 0); else want = c;
+        if (want < INT32_MIN || want > INT32_MAX) { z->bad = 1; break; }
+        if (!z->enc) store(z, a, at(a, r), want, 0);
+        if (want >= 0 && want < (int64_t)z->nc) c = (uint32_t)want + 1;
+    }
 }
 
 /* ---- a mesh: numbers of vertex arrays, corner arrays and face lists; then those, positions first */
 
+static void keep_(Src *S, Attr *a, const Attr *i, int corner)
+{
+    Src *s = a->role == NRM ? &S[0] : a->role == TAN ? &S[1] : a->role == UV && !S[2].a && a->nc > 1 && a->ty < I64 ? &S[2] : NULL;
+    if (s) { s->a = a; s->i = i; s->corner = corner; }
+}
+
 static void mesh(Z *z)
 {
     uint32_t nva = word(z), nca = word(z), ns = word(z), i, s, c, a = 3, b = 3, fi, R[4];
-    Attr *A = NULL;
+    Attr *A = NULL, *X = NULL;
     Seg *G = NULL;
     size_t keep = z->room, p;
-    int64_t *sum = NULL, *psum = NULL;
+    int64_t *sum = NULL, *psum = NULL, *fn = NULL, *ang = NULL, *ft = NULL, *vt = NULL;
+    uint32_t *cf = NULL;
+    Src S[3];                                               /* the last normals and tangents, and the first texture coordinates */
     int j;
     if (z->bad || !nva || nva > 256 || nca > 256 || ns > z->n / 3) { z->bad = 1; return; }
-    A = (Attr *)take(z, (size_t)nva + nca, sizeof(Attr), 0); G = (Seg *)take(z, ns, sizeof(Seg), 0);
+    A = (Attr *)take(z, (size_t)nva + nca, sizeof(Attr), 0); X = (Attr *)take(z, nca, sizeof(Attr), 0); G = (Seg *)take(z, ns, sizeof(Seg), 0);
     if (z->bad) goto done;
-    z->nv = z->nf = z->nc = z->np = z->nord = z->ne = z->nfaces = z->lastr = z->hist = z->pat = z->maxr = z->ah[0] = z->ah[1] = 0; z->efree = NONE;
-    memset(z->p1, 0, sizeof z->p1); memset(z->p2, 0, sizeof z->p2);
-    for (i = 0; i < nva; i++) { if (!array(z, &A[i], i ? z->nv : 0)) goto done; if (!i) { z->nv = A[0].n; if (A[0].role != POS) z->bad = 1; } }
+    z->nv = z->nf = z->nc = z->np = z->nord = z->ne = z->nfaces = z->lastr = z->hist = z->pat = z->maxr = 0; z->efree = NONE;
+    memset(z->ah, 0, sizeof z->ah); memset(z->p1, 0, sizeof z->p1); memset(z->p2, 0, sizeof z->p2);
+    for (i = 0; i < nva; i++) { if (!array(z, &A[i], i ? z->nv : 0)) goto done; if (!i) { z->nv = A[0].n; if (A[0].role != POS) z->bad = 1; } if (A[i].ixd || A[i].role > BIN) { z->bad = 1; goto done; } }
     for (s = 0; s < ns; s++) {                              /* type | big-endian << 4 | count size << 8, corners (0: they vary), faces, offset, gap */
         Seg *g = &G[s];
         uint32_t w = word(z);
-        g->ty = (int)(w & 15); g->be = (int)(w >> 4 & 1); g->cnt = (int)(w >> 8 & 7);
+        g->ty = (int)(w & 15); g->be = (int)(w >> 4 & 1); g->inv = (int)(w >> 5 & 1); g->cnt = (int)(w >> 8 & 7);
         g->arity = word(z); g->nf = word(z); g->off = word(z); g->gap = word(z);
-        if (z->bad || w & ~0x71fu || g->ty < I8 || g->ty > U32 || g->cnt == 3 || g->cnt > 4 || (!g->arity && !g->cnt) || (g->arity && g->arity < 3) || g->arity > MAXC
-            || !g->nf || g->nf > z->n / 3 || g->nf > z->n / 3 - z->nf || g->off > z->n || g->gap > z->n) { z->bad = 1; goto done; }
+        if (z->bad || w & ~0x73fu || g->ty < I8 || g->ty > U32 || g->cnt == 3 || g->cnt > 4 || (g->inv && (g->ty != I32 || g->cnt)) || (!g->arity && !g->cnt && !g->inv) || (g->arity && g->arity < 3) || g->arity > MAXC
+            || !g->nf || g->nf > z->n / 3 || g->nf > z->n / 3 - z->nf || (g->off > z->n && g->off != NONE) || g->gap > z->n) { z->bad = 1; goto done; }
         z->nf += g->nf;
     }
     z->ar = (uint8_t *)take(z, z->nf, 1, 0);
@@ -911,10 +1190,13 @@ static void mesh(Z *z)
     for (s = 0, fi = 0; s < ns; s++) {                      /* corners of each face, and where they are */
         Seg *g = &G[s];
         size_t sz = SIZE[g->ty];
+        if (g->off == NONE) g->off = z->next;
         for (p = g->off, i = 0; i < g->nf; i++, fi++) {
             uint32_t v = g->arity;
             if (!v) {
-                if (z->enc) { if (p > z->n || (size_t)g->cnt > z->n - p) { z->bad = 1; goto done; } v = (uint32_t)rd(z->im + p, g->cnt, g->be); if (v < 3 || v > MAXC) { z->bad = 1; goto done; } }
+                if (z->enc && g->inv && p <= z->n) while (v <= MAXC && (size_t)v * 4 + 4 <= z->n - p && !(rd(z->im + p + (size_t)v++ * 4, 4, g->be) >> 31)) {}
+                else if (z->enc) { if (p > z->n || (size_t)g->cnt > z->n - p) { z->bad = 1; goto done; } v = (uint32_t)rd(z->im + p, g->cnt, g->be); }
+                if (z->enc && (v < 3 || v > MAXC)) { z->bad = 1; goto done; }
                 z->cx[0] = hm(60, a); z->cx[1] = hm(z->cx[0], b);
                 if (bit_(z, v == a, 2, S_FACE + 61)) v = a; else v = (uint32_t)((int64_t)a + num(z, (int64_t)v - (int64_t)a, 56, a < 9 ? a : 9, 0, 0));
                 b = a; a = v;
@@ -926,8 +1208,13 @@ static void mesh(Z *z)
             if (!z->enc && g->cnt) wr(z->im + p, g->cnt, g->be, v);
             p += (size_t)g->cnt + v * sz + g->gap;
         }
+        z->next = p;
     }
-    for (i = 0; i < nca; i++) if (!z->nc || !array(z, &A[nva + i], z->nc) || A[nva + i].role == POS || A[nva + i].role == NRM) { z->bad = 1; goto done; }
+    for (i = 0; i < nca; i++) {
+        Attr *C = &A[nva + i], *I = &X[i];
+        if (!z->nc || !array(z, C, 0) || C->role == POS || C->role == TRK || (!C->ixd && C->role != EDG && C->n != z->nc)) { z->bad = 1; goto done; }
+        if (C->ixd && (!array(z, I, z->nc) || I->ixd || I->role != GEN || I->nc != 1 || I->ty < I8 || I->ty > U32)) { z->bad = 1; goto done; }
+    }
     z->ref = (uint32_t *)take(z, z->nv, 20, 255); z->order = (uint32_t *)take(z, z->nv, 4, 0); z->r2c = (uint32_t *)take(z, z->nv, 4, 255);
     if (z->bad) goto done;
     if (z->nf) {
@@ -947,14 +1234,14 @@ static void mesh(Z *z)
                 p += (size_t)g->cnt;
                 for (j = 0; j < n; j++) {
                     z->cj[c + (uint32_t)j] = (uint8_t)j; z->cn[c + (uint32_t)j] = (uint8_t)n;
-                    if (z->enc) { uint64_t v = rd(z->im + p + (size_t)j * sz, (int)sz, g->be); if (v >= z->nv) { z->bad = 1; goto done; } z->ix[c + (uint32_t)j] = (uint32_t)v; }
+                    if (z->enc) { uint64_t v = rd(z->im + p + (size_t)j * sz, (int)sz, g->be); if (g->inv && j == n - 1) v ^= 0xffffffffu; if (v >= z->nv) { z->bad = 1; goto done; } z->ix[c + (uint32_t)j] = (uint32_t)v; }
                 }
                 face(z, &A[0], c, n);
                 if (z->bad) goto done;
                 if (!z->enc) for (j = 0; j < n; j++) {
                     uint32_t v = z->ix[c + (uint32_t)j];
                     if (sz < 4 && v >> (8 * sz)) { z->bad = 1; goto done; }
-                    wr(z->im + p + (size_t)j * sz, (int)sz, g->be, v);
+                    wr(z->im + p + (size_t)j * sz, (int)sz, g->be, g->inv && j == n - 1 ? ~v : v);
                 }
                 c += (uint32_t)n; p += (size_t)n * sz + g->gap;
             }
@@ -968,20 +1255,48 @@ static void mesh(Z *z)
         row(z, &A[0], i, R, 2, NULL, 0); touch(z, i, R, 2);
         R[2] = R[1]; R[1] = R[0]; R[0] = i;
     }
+    memset(S, 0, sizeof S);
     for (s = 1; s < nva && !z->bad; s++) {
         begin(z, &A[s]);
+        if (A[s].role == TAN && S[2].a && !ft && z->nf) {
+            ft = (int64_t *)take(z, z->nf, 24, 0); vt = (int64_t *)take(z, z->nv, 24, 0);
+            if (z->bad) break;
+            tangents(z, &A[0], &S[2], ft, vt);
+        }
         if (A[s].role == NRM && z->nf) {
             if (!sum) {
-                sum = (int64_t *)take(z, z->nv, 72, 0); psum = (int64_t *)take(z, z->np, 24, 0);
+                sum = (int64_t *)take(z, z->nv, 72, 0); psum = (int64_t *)take(z, z->np, 72, 0);
                 if (z->bad) break;
-                sums(z, &A[0], sum, psum);
+                sums(z, &A[0], sum, psum, NULL, NULL);
             }
             normals(z, &A[s], sum, psum);
-        } else for (i = 0; i < z->nord && !z->bad; i++) { uint32_t v = z->order[i], *r = z->ref + (size_t)v * 5; row(z, &A[s], v, r, r[4], NULL, A[s].nc > 1); }
+        } else if (A[s].role == TAN || A[s].role == BIN) for (i = 0; i < z->nord && !z->bad; i++) { uint32_t v = z->order[i], *r = z->ref + (size_t)v * 5; side(z, &A[s], v, r, r[4], S, ft, vt, NONE, NONE, v); }
+        else for (i = 0; i < z->nord && !z->bad; i++) { uint32_t v = z->order[i], *r = z->ref + (size_t)v * 5; row(z, &A[s], v, r, r[4], NULL, A[s].nc > 1); }
+        keep_(S, &A[s], NULL, 0);
     }
-    for (s = 0; s < nca && !z->bad; s++) corners(z, &A[nva + s]);
+    for (s = 0; s < nca && !z->bad; s++) {
+        Attr *C = &A[nva + s];
+        if (C->role == NRM && !fn) {
+            fn = (int64_t *)take(z, z->nf, 24, 0); ang = (int64_t *)take(z, z->nc, 8, 0); cf = (uint32_t *)take(z, z->nc, 4, 0);
+            if (z->bad) break;
+            for (i = 0, c = 0; i < z->nc; i++) { cf[i] = c; if (z->cj[i] + 1 == z->cn[i]) c++; }
+            if (!sum) { sum = (int64_t *)take(z, z->nv, 72, 0); psum = (int64_t *)take(z, z->np, 72, 0); }
+            else { memset(sum, 0, (size_t)z->nv * 72); memset(psum, 0, (size_t)z->np * 72); }
+            if (z->bad) break;
+            sums(z, &A[0], sum, psum, fn, ang);                     /* from here on, twins know each other */
+            for (i = 0; i < z->nc; i++) if (z->twin[i] < i) z->twin[z->twin[i]] = i;
+        }
+        if (C->role == TAN && S[2].a && !ft) {
+            ft = (int64_t *)take(z, z->nf, 24, 0); vt = (int64_t *)take(z, z->nv, 24, 0);
+            if (z->bad) break;
+            tangents(z, &A[0], &S[2], ft, vt);
+        }
+        if (C->role == EDG) { edges(z, C); continue; }
+        corners(z, C, C->ixd ? &X[s] : NULL, fn, ang, cf, psum, S, ft, vt);
+        keep_(S, C, C->ixd ? &X[s] : NULL, 1);
+    }
 done:
-    free(A); free(G); free(sum); free(psum);
+    free(A); free(X); free(G); free(sum); free(psum); free(fn); free(ang); free(cf); free(ft); free(vt);
     free(z->ar); free(z->ix); free(z->twin); free(z->ref); free(z->order); free(z->cj); free(z->cn); free(z->r2c);
     free(z->canon); free(z->seenc); free(z->eo); free(z->ei); free(z->c2r); free(z->prev); free(z->e);
     z->ar = z->cj = z->cn = NULL; z->ix = z->twin = z->ref = z->order = z->r2c = z->canon = z->seenc = z->eo = z->ei = z->c2r = z->prev = NULL; z->e = NULL;
@@ -995,7 +1310,7 @@ static void body(Z *z)
     while (z->lp < z->nlay && !z->bad) {
         uint32_t k = word(z);
         Attr a;
-        if (k == 0) { if (array(z, &a, 0)) { if (a.role == NRM) a.role = GEN; table(z, &a); } }
+        if (k == 0) { if (array(z, &a, 0) && !a.ixd) { if (a.role == TRK) track(z, &a); else { if (a.role == NRM || a.role > COL) a.role = GEN; table(z, &a); } } else z->bad = 1; }
         else if (k == 1) mesh(z);
         else z->bad = 1;
     }

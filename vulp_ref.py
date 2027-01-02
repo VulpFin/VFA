@@ -1425,7 +1425,8 @@ def obj_decode(payload, n: int) -> bytes:
 
 # ---- vulp-mesh (vulp_mesh.c)
 _M64 = (1 << 64) - 1; _M61 = 1 << 61; _MESH_SIZE = (4, 8, 1, 1, 2, 2, 4, 4, 8); _MESH_SIGNED = (2, 4, 6, 8)
-_M_SGN, _M_TOP, _M_LOW, _M_ROLE, _M_PICK, _M_FACE = 4096, 4160, 4164, 4228, 5428, 5572
+_M_SGN, _M_TOP, _M_LOW, _M_ROLE, _M_PICK, _M_FACE = 4096, 4160, 4164, 4228, 5578, 5938
+_MGEN, _MPOS, _MNRM, _MUV, _MCOL, _MTAN, _MBIN, _MTRK, _MEDG = range(9)
 
 def _clamp64(v): return ((v + (1 << 63)) & _M64) - (1 << 63)          # wrap to a signed 64-bit number
 
@@ -1433,13 +1434,18 @@ class _MeshArray:
     def __init__(self, z, rows):
         w, self.nc, self.n, self.off, self.step, self.per = z.words(6)
         self.role = w & 255; self.ty = w >> 8 & 15; self.end = "big" if w >> 12 & 1 else "little"
-        if (w >> 13 or self.role > 4 or self.ty > 8 or not 1 <= self.nc <= 64 or not 1 <= self.n <= z.n or not self.per or (rows and self.n != rows)
-                or (self.role == 2 and (self.nc != 3 or self.ty > 5)) or (self.role == 1 and (self.nc != 3 or self.ty > 1))): _bad()
+        role = self.role; self.ixd = w >> 13 & 1; self.fine = w >> 14 & 1
+        if (w >> 15 or role > _MEDG or self.ty > 8 or not 1 <= self.nc <= 64 or not 1 <= self.n <= z.n or not self.per or (rows and self.n != rows)
+                or (role in (_MNRM, _MBIN) and (self.nc != 3 or self.ty > 5)) or (role == _MPOS and (self.nc != 3 or self.ty > 1)) or (role == _MTAN and (self.nc not in (3, 4) or self.ty > 5))
+                or (role == _MTRK and self.ty > 1) or (role == _MEDG and (self.nc != 1 or self.ty != 6 or self.ixd))): _bad()
         self.s = _MESH_SIZE[self.ty]; self.size = self.nc * self.s; self.mb = (23, 52)[self.ty] if self.ty < 2 else 0; self.f32 = 0
+        if not self.step: self.step = self.size * self.per
+        if self.off == _M32: self.off = z.next
+        z.next = self.off + self.n * self.size
         runs = (self.n - 1) // self.per + 1
         if self.per > z.n // self.size or (runs - 1) * self.step > z.n: _bad()
         for i in range(runs): z.claim(self.off + i * self.step, (self.per if i + 1 < runs else self.n - i * self.per) * self.size)
-        self.eq = [0] * 8; self.kh = self.rh = self.pc = 0; self.pv = [0, 0]; self.ps = [0, 0, 0]; self.score = [0] * 4
+        self.eq = [0] * 8; self.kh = self.rh = self.pc = 0; self.pv = [0, 0]; self.ps = [0, 0, 0]; self.score = [0] * 8; self.sg = 1; self.ts = [[0] * 4 for _ in range(8)]
         self.er = [None] * 8; self.le = [None] * 8; self.nz = [0] * 8; self.im = z.im
         self.fmask = (1 << max(4, min(16, self.n.bit_length()))) - 1; self.fol = {}
 
@@ -1490,6 +1496,12 @@ class _MeshArray:
         return self.fix(x, E)
     def from30(self, v): return self.unfix(v, (1023 if self.mb == 52 else 127) + 29) if self.mb else (v * self.scale() + (1 << 29)) >> 30
 
+    def bias(self): return 1023 if self.mb == 52 else 127
+    def to59(self, x): return self.to30(x) << 29 if not self.mb else 0 if self.expo(x) > self.bias() else self.fix(x, self.bias())
+    def dir(self, r):
+        o = [0, 0, 0] if r is None else [self.to30(x) for x in self.row(r)[:3]]
+        return o if max(map(abs, o)) <= _OBJ_ONE * 3 // 2 else [0, 0, 0]
+
     def step_(self, p): return self.expo(p) + 60 - self.mb if self.mb else 1
     def off_by(self, x, p):
         if x == p: return self.step_(p) - 12
@@ -1510,7 +1522,7 @@ class _MESH(_OBJ):
         global _CM_TABLES
         if _CM_TABLES is None: _CM_TABLES = _cm_tables()
         if len(p) < 4: _bad()
-        self.p = p; self.n = n; self.lay = layout; self.lp = 0; self.im = bytearray(n); self.used = bytearray(n); self.rest = rest
+        self.p = p; self.n = n; self.lay = layout; self.lp = self.next = 0; self.im = bytearray(n); self.used = bytearray(n); self.rest = rest
         tb = max(14, min(22, (n // 24).bit_length() + 2)); self.sh = 32 - tb; self.pbits = tb - 2
         self.t = {}; self.seen = {}; self.w = {}; self.cx = [0] * 6; self.lastnb = 0
         self.st, self.dt = _CM_TABLES
@@ -1594,7 +1606,7 @@ class _MESH(_OBJ):
         a.rh = (a.rh << 3 | 7) & _M32
         return False
 
-    def row(self, a, r, f, kind, geo, whole):
+    def row(self, a, r, f, kind, geo, whole, fine=None):
         a.pc = 0
         if whole:
             key = f[3] if f[3] is not None else f[0]; last = None
@@ -1604,10 +1616,13 @@ class _MESH(_OBJ):
             h = self.row_hash(a, f[0]); last = a.fol.get(h); a.fol[h] = r
             if last is not None and self.row_hit(a, r, ((last, 5),), kind, None): return
         o = range(a.nc); p = a.at(r); R = [None if k is None else a.row(k) for k in f]
-        if geo is not None: ab = [abs(x) for x in geo]; big = ab.index(max(ab)); o = ((big + 1) % 3, (big + 2) % 3, big)
+        if geo is not None: ab = [abs(x) for x in geo]; big = ab.index(max(ab)); o = ((big + 1) % 3, (big + 2) % 3, big, *range(3, a.nc))
         for k, i in enumerate(o):
             alt = [R[0][i] if R[0] else 0]
-            if geo is not None:
+            if geo is not None and k < 3 and fine: g = a.unfix(fine[i], a.bias())
+            elif geo is not None and k == 2 and a.fine and a.mb == 52:
+                u, v = (a.to59(a.load(p + j * a.s)) for j in o[:2]); u = _isqrt(max(0, (1 << 118) - u * u - v * v)); g = a.unfix(-u if geo[i] < 0 else u, 1023)
+            elif geo is not None and k < 3:
                 g = geo[i]
                 if k == 2:
                     u, v = (a.to30(a.load(p + j * a.s)) for j in o[:2])
@@ -1626,6 +1641,22 @@ class _MESH(_OBJ):
         self.begin(a)
         for r in range(a.n): self.row(a, r, (r - 1 if r else None, r - 2 if r > 1 else None, r - 3 if r > 2 else None, None), 2, None, a.nc > 1)
 
+    def track(self, a):
+        self.begin(a)
+        for r in range(a.n):
+            v = [a.row(r - 1 - k) if r > k else None for k in range(3)]; last = None; a.pc = 0; v[0] = v[0] or [0] * a.nc
+            if r:
+                h = _hm(self.row_hash(a, r - 1), self.row_hash(a, r - 2) if r > 1 else 0) >> 16 & a.fmask; last = a.fol.get(h); a.fol[h] = r
+                if a.nc > 1 and self.row_hit(a, r, ((r - 1, 1), (last, 4), (r - 2 if r > 1 else None, 2)), 2, None): continue
+            v[1] = v[1] or v[0]; v[2] = v[2] or v[1]; p = a.at(r)
+            for i, abc in enumerate(zip(*v)):
+                ts = a.ts[i & 7]; E = max(map(a.expo, abc)); x, y, w = (a.fix(k, E) for k in abc)
+                g = (abc[0], a.unfix(x + (x - y >> 1), E), a.unfix(2 * x - y, E), a.unfix(3 * x - 3 * y + w, E)); best = ts.index(min(ts)); alt = [abc[0]]
+                if a.nc > 1: alt += [abc[1]] if r > 1 else []
+                elif last is not None: alt.append(a.load(a.at(last)))
+                self.value(a, p + i * a.s, i, alt, g[best], best); x = a.load(p + i * a.s)
+                for k in range(4): ts[k] += (a.off_by(x, g[k]) - a.step_(x) + 12) * 16 - ts[k] >> 2
+
     # ---- faces
     def pick(self, g, cands, frm, lim, ctx):
         cx = self.cx; hm = _hm; done = []
@@ -1636,7 +1667,7 @@ class _MESH(_OBJ):
             if self.bit(5, _M_PICK + g * 72 + t * 8 + k): self.ah[g] = (ah << 3 | t & 7) & _M32; return v
             done.append(v)
         self.ah[g] = (self.ah[g] << 3 | 7) & _M32
-        d = frm + self.num(50 + g, self.lastnb, cands[0][1], 0)
+        d = frm + self.num((50 if g < 2 else 55) + g, self.lastnb, cands[0][1], 0)
         if not 0 <= d < lim: _bad()
         return d
 
@@ -1705,40 +1736,128 @@ class _MESH(_OBJ):
     # ---- normals and corners
     def sums(self, P):
         pos = [P.row(i) for i in range(self.nv)]; G = max(P.expo(x) for v in pos for x in v); c0 = 0
-        sm = [[0] * 9 for _ in pos]; psum = [[0] * 3 for _ in self.c2r]
+        sm = [[0] * 9 for _ in pos]; psum = [[0] * 9 for _ in self.c2r]; self.fn = []; self.ang = []
         for n in self.ar:
             f = self.ix[c0:c0 + n]; c0 += n; u = [pos[v] for v in f]; E = max(P.expo(x) for v in u for x in v); o = [P.fix(x, E) for x in u[0]]
             u = [[P.fix(x, E) - y for x, y in zip(v, o)] for v in u]; t = max(map(_top, u))
-            if not t: continue
+            if not t: self.fn.append([0, 0, 0]); self.ang += [0] * n; continue
             t -= 25 if n > 4 else 29; u = [[_scale(x, t) for x in v] for v in u]; N = [0, 0, 0]
             for j in range(1, n - 1): N = [x + y for x, y in zip(N, _cross(u[j], u[j + 1]))]
-            nn = _unit(N); sh = 2 * (G + 39 - E - t); N = [0 if sh > 62 else x >> sh for x in N]
+            nn = _unit(N); self.fn.append(nn); sh = 2 * (G + 39 - E - t); N = [0 if sh > 62 else x >> sh for x in N]
             for j, v in enumerate(f):
                 w = _angle([x - y for x, y in zip(u[(j + 1) % n], u[j])], [x - y for x, y in zip(u[j - 1], u[j])])
-                c = [x * w >> 30 for x in nn]; s = sm[v]; q = psum[self.r2c[v]]
-                for k in range(3): s[k] += c[k]; s[3 + k] += nn[k]; s[6 + k] = max(-_M61, min(_M61, s[6 + k] + N[k])); q[k] += c[k]
+                c = [x * w >> 30 for x in nn]; self.ang.append(w)
+                for s in (sm[v], psum[self.r2c[v]]):
+                    for k in range(3): s[k] += c[k]; s[3 + k] += nn[k]; s[6 + k] = max(-_M61, min(_M61, s[6 + k] + N[k]))
         return sm, psum
 
     def normals(self, a, sm, psum):
         for v in self.order:
-            s = sm[v]; c = self.r2c[v]; pr = [_unit(x) for x in (s[:3], s[3:6], s[6:], psum[c] if c is not None else s[:3])]; best = a.score.index(min(a.score))
-            self.row(a, v, *self.refs[v], pr[best], True); x = [a.to30(k) for k in a.row(v)]
-            for w in range(4): a.score[w] += (min(2 * _OBJ_ONE, sum(abs(k - g) for k, g in zip(x, pr[w]))) - a.score[w]) >> 3
+            s = sm[v]; c = self.r2c[v]; pr = [_unit(x) for x in (s[:3], s[3:6], s[6:], psum[c][:3] if c is not None else s[:3])]; best = a.score.index(min(a.score[:4]))
+            self.row(a, v, *self.refs[v], pr[best], True); self.rate(a, v, pr)
 
-    def corners(self, a):
-        self.begin(a); last = {}; twin = self.twin
+    def rate(self, a, r, pr):
+        x = [a.to30(k) for k in a.row(r)[:3]]
+        for w, p in enumerate(pr): a.score[w] += (min(2 * _OBJ_ONE, sum(abs(k - g) for k, g in zip(x, p))) - a.score[w]) >> 3
+
+    # ---- tangents. An array that is done: (array, index array or None, has a row per corner)
+    def src(self, s, c, v):
+        if s is None or (s[2] and c is None): return None
+        return v if not s[2] else s[1].load(s[1].at(c)) if s[1] else c
+
+    def tangents(self, P, U):
+        self.ft = []; self.vt = [[0, 0, 0] for _ in range(self.nv)]; c0 = 0
+        for n in self.ar:
+            f = self.ix[c0:c0 + n]; u = [P.row(v) for v in f[:3]]; E = max(P.expo(x) for v in u for x in v); u = [[P.fix(x, E) for x in v] for v in u]
+            u = [[x - y for x, y in zip(v, u[0])] for v in u[1:]]; t = max(map(_top, u)) - 29; u = [[_scale(x, t) for x in v] for v in u]; w = []
+            uv = [U[0].row(self.src(U, c0 + i, f[i])) for i in range(3)]
+            for k in (0, 1):
+                E = max(U[0].expo(x[k]) for x in uv); x = [U[0].fix(y[k], E) for y in uv]; x = [x[1] - x[0], x[2] - x[0]]; e = _top(x) - 29; w.append([_scale(y, e) for y in x])
+            e = -1 if w[0][0] * w[1][1] < w[0][1] * w[1][0] else 1; o = _unit([e * (x * w[1][1] - y * w[1][0]) for x, y in zip(*u)])
+            self.ft.append(o); c0 += n
+            for v in f:
+                for k in range(3): self.vt[v][k] += o[k] >> 4
+
+    def side(self, a, r, R, kind, c, f, v):
+        N, T, _ = self.S; rn = self.src(N, c, v); rt = self.src(T, c, v)
+        if a.role == _MBIN and rn is not None and rt is not None:
+            x = [N[0].to59(k) for k in N[0].row(rn)]; y = [T[0].to59(k) for k in T[0].row(rt)[:3]]
+            fine = [a.sg * (k + (1 << 58) >> 59) for k in _cross(x, y)]; t = [k >> 29 for k in fine]; t = [0 if abs(k) >> 31 else k for k in t]
+            self.row(a, r, R, kind, t, True, fine if a.mb else None)
+        else:
+            n = N[0].dir(rn) if N else [0, 0, 0]; zero = [0, 0, 0]
+            def flat(t, sg=1):
+                d = (t[0] * n[0] >> 2) + (t[1] * n[1] >> 2) + (t[2] * n[2] >> 2) >> 28; return [sg * x for x in _unit([x - (0 if abs(d) >> 31 else y * d >> 30) for x, y in zip(t, n)])]
+            pr = [flat(_unit(self.vt[v]) if self.ft else zero, a.sg), flat(self.ft[f] if self.ft and f is not None else zero, a.sg),
+                  flat(a.dir(R[3] if R[3] is not None else R[1])), flat(a.dir(R[0]))]
+            best = a.score.index(min(a.score[:4])); self.row(a, r, R, kind, pr[best], True); self.rate(a, r, pr); t = pr[f is not None]
+        if sum(x * y >> 2 for x, y in zip(t, a.dir(r))) < 0: a.sg = -a.sg
+
+    # ---- arrays with a row per corner
+    def pv(self, c): j, n = self.corner[c]; return c - 1 if j else c + n - 1
+
+    def fan(self, c, lim):
+        fn = self.fn; cf = self.cf; s = list(fn[cf[c]]); q = [x * self.ang[c] >> 30 for x in s]; twin = self.twin
+        for way in (0, 1):
+            u = c
+            for _ in range(64):
+                m = twin.get(u if way else self.pv(u))
+                if m is None: break
+                if way: m = self.nx(m)
+                if m == c: break
+                if sum(x * y >> 30 for x, y in zip(fn[cf[u]], fn[cf[m]])) < lim: break
+                for k, x in enumerate(fn[cf[m]]): s[k] += x; q[k] += x * self.ang[m] >> 30
+                u = m
+            if m == c: break
+        return [_unit(s), _unit(q)]
+
+    def corners(self, a, I, psum):
+        self.begin(a); last = {}; last2 = {}; twin = self.twin; X = []; done = set(); top = f = 0; role = a.role; row = (lambda c: X[c]) if I else (lambda c: c)
         for c, v in enumerate(self.ix):
-            j, n = self.corner[c]; c0 = c - j; R = [c - 1 if c else None, c - 2 if c > 1 else None, None, last.get(v)]; kind = 2
-            t = twin.get(c); q = twin.get(c - 1 if j else c + n - 1)
-            if t is not None and self.nx(t) < c: R[3] = self.nx(t)
-            elif q is not None and q < c: R[3] = q
-            if j > 1 and j == n - 1:
-                R[1] = c0; kind = 0; t = twin.get(c0)
-                if n == 4: R[2] = c0 + 1; kind = 3
-                elif n == 3 and t is not None and self.corner[t][1] == 3:
-                    x = self.nx(t); y = self.nx(x)
-                    if x < c0 and y < c0 and t < c0 and a.raw(t) == a.raw(c0 + 1) and a.raw(x) == a.raw(c0): R[2] = y; kind = 1
-            self.row(a, c, R, kind, None, True); last[v] = c
+            j, n = self.corner[c]; c0 = c - j; t = twin.get(c); q = twin.get(self.pv(c)); kind = 2; r = c; fresh = True; old = last.get(v)
+            t1 = row(self.nx(t)) if t is not None and self.nx(t) < c else None; t2 = row(q) if q is not None and q < c else None
+            R = [row(c - 1) if c else None, row(c - 2) if c > 1 else None, None, t1 if t1 is not None else t2 if t2 is not None else old]
+            if I:
+                b = R[0]; ctx = (t1 is not None) + 2 * (t2 is not None) + 4 * (t1 == t2) + 8 * (old is not None) + 16 * (old == t1) + 32 * (b == t1 or b == t2) + 64 * (j == 0)
+                r = self.pick({_MUV: 2, _MNRM: 3}.get(role, 4), ((t1, 0), (t2, 1), (old, 2), (top, 3), (b, 4), (None if b is None else b + 1, 5), (last2.get(v), 6)), b or 0, a.n, ctx)
+                if r >> 8 * I.s: _bad()
+                p = I.at(c); self.im[p:p + I.s] = r.to_bytes(I.s, I.end); X.append(r); fresh = r not in done; done.add(r); top = max(top, r + 1); R[3] = old
+            if fresh:
+                if j > 1 and j == n - 1:
+                    R[1] = row(c0); kind = 0; t = twin.get(c0)
+                    if n == 4: R[2] = row(c0 + 1); kind = 3
+                    elif n == 3 and t is not None and self.corner[t][1] == 3:
+                        y = self.nx(t); w = self.nx(y)
+                        if y < c0 and w < c0 and t < c0 and a.raw(row(t)) == a.raw(row(c0 + 1)) and a.raw(row(y)) == a.raw(row(c0)): R[2] = row(w); kind = 1
+                if I: R = [None if k == r else k for k in R]
+                elif role in (_MNRM, _MTAN, _MBIN): R[2] = t1 if t1 is not None else R[2]; R[1] = t2 if t2 is not None else R[1]; R[3] = old
+                if role == _MNRM:
+                    s = psum[self.r2c[v]]; pr = [self.fn[f], *(_unit(s[k:k + 3]) for k in (0, 3, 6)), *self.fan(c, 929887697), *self.fan(c, _OBJ_ONE // 2)]
+                    self.row(a, r, R, kind, pr[a.score.index(min(a.score))], True); self.rate(a, r, pr)
+                elif role in (_MTAN, _MBIN): self.side(a, r, R, kind, c, f, v)
+                else: self.row(a, r, R, kind, None, True)
+            if old != r: last2[v] = old; last[v] = r
+            f += j == n - 1
+        if I:
+            R = (None,) * 4
+            if role in (_MNRM, _MTAN, _MBIN): a.role = 0
+            for i in range(a.n):
+                if i not in done: self.row(a, i, R, 2, None, a.nc > 1); R = (i, None, None, None)
+            a.role = role
+
+    def edges(self, a):
+        c = h = 0; cx = self.cx; nc = len(self.ix)
+        for r in range(a.n):
+            while c < nc and self.twin.get(c, nc) < c: c += 1
+            cx[0] = _hm(90, h & 255); cx[1] = _hm(91, h & 3); k = self.bit(2, _M_FACE + 62); h = h << 1 | k
+            v = c if k else c + self.num(60, self.lastnb, 0, 0)
+            if not -1 << 31 <= v < 1 << 31: _bad()
+            a.store(a.at(r), v, 0)
+            if 0 <= v < nc: c = v + 1
+
+    def keep(self, a, i, corner):
+        k = {_MNRM: 0, _MTAN: 1}.get(a.role, 2 if a.role == _MUV and self.S[2] is None and a.nc > 1 and a.ty < 8 else None)
+        if k is not None: self.S[k] = (a, i, corner)
 
     def mesh(self):
         nva, nca, ns = self.words(3)
@@ -1746,15 +1865,16 @@ class _MESH(_OBJ):
         A = []; self.nv = 0
         for i in range(nva):
             A.append(_MeshArray(self, self.nv)); self.nv = A[0].n
-            if A[0].role != 1: _bad()
+            if A[0].role != 1 or A[i].ixd or A[i].role > _MBIN: _bad()
         segs = []; nf = 0
         for _ in range(ns):
-            w, arity, k, off, gap = self.words(5); ty = w & 15; cnt = w >> 8 & 7
-            if (w & ~0x71f or not 2 <= ty <= 7 or cnt == 3 or cnt > 4 or (not arity and not cnt) or 0 < arity < 3 or arity > 255 or not k
-                    or k > self.n // 3 - nf or off > self.n or gap > self.n): _bad()
-            nf += k; segs.append((_MESH_SIZE[ty], "big" if w >> 4 & 1 else "little", cnt, arity, k, off, gap))
+            w, arity, k, off, gap = self.words(5); ty = w & 15; cnt = w >> 8 & 7; inv = w >> 5 & 1
+            if (w & ~0x73f or not 2 <= ty <= 7 or cnt == 3 or cnt > 4 or (inv and (ty != 6 or cnt)) or (not arity and not cnt and not inv) or 0 < arity < 3 or arity > 255 or not k
+                    or k > self.n // 3 - nf or self.n < off != _M32 or gap > self.n): _bad()
+            nf += k; segs.append((_MESH_SIZE[ty], "big" if w >> 4 & 1 else "little", cnt, arity, k, off, gap, inv))
         self.begin(A[0]); self.ar = []; self.corner = []; place = []; a = b = 3; cx = self.cx
-        for s, end, cnt, arity, k, p, gap in segs:
+        for s, end, cnt, arity, k, p, gap, inv in segs:
+            if p == _M32: p = self.next
             for _ in range(k):
                 v = arity
                 if not v:
@@ -1762,33 +1882,48 @@ class _MESH(_OBJ):
                     if not 3 <= v <= 255: _bad()
                 self.claim(p, cnt + v * s)
                 if cnt: self.im[p:p + cnt] = v.to_bytes(cnt, end)
-                self.ar.append(v); place.append((p + cnt, s, end)); self.corner += [(j, v) for j in range(v)]; p += cnt + v * s + gap
+                self.ar.append(v); place.append((p + cnt, s, end, inv)); self.corner += [(j, v) for j in range(v)]; p += cnt + v * s + gap
+            self.next = p
         C = []
         for _ in range(nca):
             if not self.corner: _bad()
-            C.append(_MeshArray(self, len(self.corner)))
-            if C[-1].role in (1, 2): _bad()
+            a = _MeshArray(self, 0); I = None; nc = len(self.corner)
+            if a.role in (_MPOS, _MTRK) or (not a.ixd and a.role != _MEDG and a.n != nc): _bad()
+            if a.ixd:
+                I = _MeshArray(self, nc)
+                if I.ixd or I.role or I.nc != 1 or not 2 <= I.ty <= 7: _bad()
+            C.append((a, I))
         self.ix = []; self.twin = {}; self.c2r = []; self.r2c = [None] * self.nv; self.prev = {}; self.eo = []; self.ei = []; self.refs = {}; self.order = []
-        self.nopen = self.nfaces = self.lastr = self.hist = self.pat = self.maxr = 0; self.ah = [0, 0]; self.emax = self.n // 16 + 1024; self.p1 = self.p2 = [0] * 3; c = 0
-        for n, (p, s, end) in zip(self.ar, place):
+        self.nopen = self.nfaces = self.lastr = self.hist = self.pat = self.maxr = 0; self.ah = [0] * 5; self.emax = self.n // 16 + 1024; self.p1 = self.p2 = [0] * 3; c = 0
+        for n, (p, s, end, inv) in zip(self.ar, place):
             self.face(A[0], c, n)
             for j in range(n):
                 v = self.ix[c + j]
                 if v >> 8 * s: _bad()
-                self.im[p + j * s:p + j * s + s] = v.to_bytes(s, end)
+                self.im[p + j * s:p + j * s + s] = (v ^ _M32 if inv and j == n - 1 else v).to_bytes(s, end)
             c += n
         R = (None,) * 4
         for i in range(self.nv):
             if i not in self.refs: self.row(A[0], i, R, 2, None, False); self.refs[i] = (R, 2); self.order.append(i); R = (i, R[0], R[1], None)
-        sm = None
+        sm = psum = None; self.S = [None] * 3; self.ft = None
+        def need(a):
+            if a.role == _MTAN and self.S[2] and not self.ft and nf: self.tangents(A[0], self.S[2])
         for a in A[1:]:
-            self.begin(a)
-            if a.role == 2 and nf:
+            self.begin(a); need(a)
+            if a.role in (_MTAN, _MBIN):
+                for v in self.order: self.side(a, v, *self.refs[v], None, None, v)
+            elif a.role == 2 and nf:
                 if sm is None: sm = self.sums(A[0])
                 self.normals(a, *sm)
             else:
                 for v in self.order: self.row(a, v, *self.refs[v], None, a.nc > 1)
-        for a in C: self.corners(a)
+            self.keep(a, None, False)
+        for a, I in C:
+            if a.role == _MNRM and psum is None:
+                psum = self.sums(A[0])[1]; self.cf = [k for k, n in enumerate(self.ar) for _ in range(n)]; self.twin.update({y: x for x, y in self.twin.items() if y < x})
+            need(a)
+            if a.role == _MEDG: self.edges(a)
+            else: self.corners(a, I, psum); self.keep(a, I, True)
 
     def run(self):
         while self.lp < len(self.lay):
@@ -1796,7 +1931,9 @@ class _MESH(_OBJ):
             if k > 1: _bad()
             if k: self.mesh(); continue
             a = _MeshArray(self, 0)
-            if a.role == 2: a.role = 0
+            if a.ixd: _bad()
+            if a.role == _MTRK: self.track(a); continue
+            if a.role == _MNRM or a.role > _MCOL: a.role = 0
             self.table(a)
         if self.ip != len(self.p): _bad()
         free = [i for i, u in enumerate(self.used) if not u]
