@@ -242,7 +242,7 @@ class Survey:
             back += [x - self.lay.length for x in ends]
         out = list(dict.fromkeys(out + back))
         # the best guess, for when no block is left that tells (up to 7 bytes of padding may precede a signature)
-        self.guess = out.index(next((s for s in front if any(abs(s - x) < 8 for x in back)), next((s for s in back if 0 <= s - end <= MAX_MANIFEST), front[-1])))
+        self.guess = out.index(next((s for s in front[::-1] if any(abs(s - x) < 8 for x in back)), next((s for s in back if 0 <= s - end <= MAX_MANIFEST), front[-1])))
         return out
 
     def read_block(self, i, start):
