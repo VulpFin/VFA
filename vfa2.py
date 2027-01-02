@@ -931,12 +931,14 @@ def _fbx_split(raw):
     """Take a binary FBX file apart: (the arrays, each as _fbx_arrays has it but with its unpacked bytes in place of the
     position, its method and its position and size in the file; the file with node sizes, or as it is; flags)."""
     arrays = []; places = []; room = scene_limit(len(raw)) - len(raw)
+    work = 2 * scene_limit(len(raw))                      # do not unpack without end what is then not used
     for name, ty, n, packed, q, size, geo, layer in _fbx_arrays(raw):
         want = n * MESH_SIZES[ty]; how = 0
         if n < 4 or (not packed and size != want): continue
         b = raw[q:q + size]
         if packed:
-            if want - size > room or size < 16 or b[:2] not in ZLIB_HEADS: continue
+            if want - size > room or want > work or size < 16 or b[:2] not in ZLIB_HEADS: continue
+            work -= want
             d = zlib.decompressobj(); z = b
             try: b = d.decompress(z, want + 1)
             except zlib.error: continue
