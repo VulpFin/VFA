@@ -9,7 +9,7 @@ VFA correctness harness (VFA1 and VFA2). No pytest needed:
     python test_vfa.py --big            # also the >4 GiB single-file tests (needs ~13 GB free, slow)
     python test_vfa.py --fuzz 5000      # more fuzz cases per archive (default 600)
     python test_vfa.py --only fuzz,ra   # groups: roundtrip,sample,encrypt,append,ra,refuse,paths,fuzz,determinism,sfx,signed,
-                                        #         codec,native,lz,cm,stl,obj,3mf,ply,fbx,dedup,checkpoint,recovery,create,big
+                                        #         codec,native,lz,cm,stl,obj,3mf,ply,fbx,glb,dedup,checkpoint,recovery,create,big
 
 What "pass" means:
   roundtrip     every file comes back byte-identical (all methods x solid/non-solid, multi-block, edge-case files)
@@ -1365,7 +1365,7 @@ def t2_native(work, corpus):
                                                 "_lz_encode", "_lz_decode", "_cm_encode", "_cm_decode", "cm_bits",
                                                 "_code_hints", "_segment", "_reference", "_resume", "_in_base", "_drop_replaced",
                                                 "_append", "add_file", "_chunk", "_mesh_part", "_add_stl", "_add_whole", "is_obj", "_obj_decode", "_encode_obj_chunk", "obj_model_bytes", "_mesh_wins",
-                                                "is_3mf", "mf_text_limit", "mf_model_bytes", "is_ply", "mesh_model_bytes", "_mesh_decode", "_array", "_ply_layouts", "_encode_ply_chunk", "scene_limit", "scene_model_bytes", "_scene_decode", "is_fbx", "_fbx_sizes", "_fbx_arrays", "_fbx_meshes", "_fbx_split", "_fbx_image", "_encode_fbx_chunk",
+                                                "is_3mf", "mf_text_limit", "mf_model_bytes", "is_ply", "mesh_model_bytes", "_mesh_decode", "_array", "_ply_layouts", "_encode_ply_chunk", "scene_limit", "scene_model_bytes", "_scene_decode", "is_fbx", "_fbx_sizes", "_fbx_arrays", "_fbx_meshes", "_fbx_split", "_fbx_image", "_encode_fbx_chunk", "_encode_scene_chunk", "is_glb", "_glb_arrays", "_glb_image", "_encode_glb_chunk",
                                                 "_mf_stream", "_mf_decode", "_mf_split", "_encode_3mf_chunk", "stl_triangles", "_stl_encode",
                                                 "_stl_decode", "_encode_stl_chunk", "stl_model_bytes"}}
     hits = []
@@ -2763,10 +2763,10 @@ def mesh_layout(n):
         nv = n // 2 // 28; nf = n // 4 // 195; f = nv * 28; off = f + nf * 195
         w = [1, 3, 4, 1, 1, 3, nv, 0, 28, 1, 2, 3, nv, 12, 28, 1, 4 | 3 << 8, 4, nv, 24, 28, 1, 3, 3, nf, f, 192, 3 | 5 << 8 | 1 << 12, 2, nf * 3, f + 3, 195, 3,
              2 | 1 << 8 | 1 << 14, 3, nf * 3, f + 15, 195, 3, 5, 3, nf * 3, f + 87, 195, 3, 6 | 1 << 8 | 1 << 14, 3, nf * 3, f + 123, 195, 3]
-    for size, ty, role in ((16, 1, 0), (16, 8, 0), (2, 2, 0), (8, 0, 7)):
+    for size, ty, role in ((16, 1, 0), (16, 8, 0), (2, 2, 0), (8, 0, 7), (16, 0, 9)):
         rows = (n - off) // 3 // size
         if not rows: break
-        w += [0, ty << 8 | role, 2, rows, off, size, 1]; off += rows * size
+        w += [0, ty << 8 | role, 4 if role == 9 else 2, rows, off, size, 1]; off += rows * size
     return struct.pack(f"<{len(w)}I", *w)
 
 def ply_file(n, big=False, real="float", normals=False, uv=False, colour=False, quads="tri", split=False, wedge=False, faces=True, index="int", count="uchar", extra=False, seed=1, tail=b"", eol="\n"):
@@ -3152,12 +3152,171 @@ def t2_fbx(work, quick):
         try: open_extract(p, work / "fbx_old_out"); check("vfa2 refuse: a reader without vulp-scene names the coder", False, "accepted")
         except vx.VFAError as ex: check("vfa2 refuse: a reader without vulp-scene names the coder", "coder id 8" in str(ex), str(ex))
     finally: V2.CODERS[S] = saved
-    for params, what in ((b"", "0 bytes"), (b"\x02", "model 2"), (b"\x01\0", "2 bytes")):
+    for params, what in ((b"", "0 bytes"), (b"\x03", "model 3"), (b"\x01\0", "2 bytes")):
         try: V2._scene_decode(params, pay, len(mid)); check(f"vfa2 fbx: params {what} refused", False, "accepted")
         except vx.VFAError as ex: check(f"vfa2 fbx: params {what} refused with a reason ({str(ex)[:60]})", "parameters" in str(ex) or "model" in str(ex), str(ex))
     for argv, why in ((["--format", "vfa2", "--method", "tans", "--fbx", "on"], "--fbx on needs"), (["--format", "vfa1", "--fbx", "on"], "--format vfa2 only")):
         r = vfa("c", work / "fbx_no.vfa", "m/b_note.txt", *argv, cwd=top, expect=None)
         check(f"vfa2 fbx: '{' '.join(argv)}' is refused", r.returncode != 0 and why in r.stderr + r.stdout, r.stderr[-200:])
+
+def glb_join(doc, data, pad=b" "):
+    j = doc if isinstance(doc, bytes) else json.dumps(doc, separators=(",", ":")).encode(); j += pad * (-len(j) % 4)
+    return b"glTF" + struct.pack("<III", 2, 28 + len(j) + len(data), len(j)) + b"JSON" + j + struct.pack("<I", len(data)) + b"BIN\0" + data
+
+def glb_file(n, index="H", interleave=False, prims=1, indexed=True, tangents=False, colour=None, skin=False, morph=False, bones=0, keys=40, picture=b"", edit=None, seed=1):
+    """A GLB file with a wavy surface of n by n squares: index is the type of the vertex numbers (B, H, I; None: no faces),
+    prims the number of parts that share the vertices, bones that of animated bones; edit changes the JSON part."""
+    import math
+    rnd = random.Random(seed); N = n + 1; norm = lambda v: (lambda l: tuple(x / l for x in v))(math.sqrt(sum(x * x for x in v)) or 1.0); R = range(N * N)
+    P = [(x + 0.1 * math.sin(y), y * 1.1, 2 * math.sin(x * 0.7) * math.cos(y * 0.5) + rnd.random() * 0.01) for y in range(N) for x in range(N)]
+    M = [norm((-1.4 * math.cos(x * 0.7) * math.cos(y * 0.5), math.sin(x * 0.7) * math.sin(y * 0.5), 1.0)) for y in range(N) for x in range(N)]
+    F = [v for y in range(n) for x in range(n) for a in (y * N + x,) for v in (a, a + 1, a + N + 1, a, a + N + 1, a + N)]
+    attr = {"POSITION": ("f", 3, P), "NORMAL": ("f", 3, M), "TEXCOORD_0": ("f", 2, [(round(p[0] / n, 4), round(p[1] / n, 4)) for p in P])}
+    if tangents: attr["TANGENT"] = ("f", 4, [(*norm((1 - m[0] * m[0], -m[0] * m[1], -m[0] * m[2])), 1.0) for m in M])
+    if colour: attr["COLOR_0"] = (colour, 4, [((v % 7) / 8 if colour == "f" else v % 7 * 30,) * 3 + (1.0 if colour == "f" else 255,) for v in R])
+    if skin: attr["JOINTS_0"] = ("B", 4, [(v // N, v // N + 1, 0, 0) for v in R]); attr["WEIGHTS_0"] = ("f", 4, [(w, 1 - w, 0.0, 0.0) for v in R for w in (v % N / N,)])
+    data = bytearray(); views = []; acc = []; codes = {"b": 5120, "B": 5121, "h": 5122, "H": 5123, "I": 5125, "f": 5126}; kinds = {1: "SCALAR", 2: "VEC2", 3: "VEC3", 4: "VEC4"}
+    def put(ty, nc, rows):
+        data.extend(bytes(-len(data) % 4)); views.append({"buffer": 0, "byteOffset": len(data)}); acc.append({"bufferView": len(views) - 1, "componentType": codes[ty], "count": len(rows), "type": kinds[nc]})
+        for row in rows: data.extend(struct.pack(f"<{nc}{ty}", *row))
+        views[-1]["byteLength"] = len(data) - views[-1]["byteOffset"]; return len(acc) - 1
+    if interleave:
+        sizes = [struct.calcsize(f"<{nc}{ty}") for ty, nc, _ in attr.values()]; views.append({"buffer": 0, "byteOffset": 0, "byteStride": sum(sizes), "byteLength": sum(sizes) * len(P)})
+        for k, (ty, nc, rows) in enumerate(attr.values()): acc.append({"bufferView": 0, "componentType": codes[ty], "count": len(rows), "type": kinds[nc], "byteOffset": sum(sizes[:k])})
+        for v in R:
+            for ty, nc, rows in attr.values(): data += struct.pack(f"<{nc}{ty}", *rows[v])
+        at = {k: i for i, k in enumerate(attr)}
+    else: at = {k: put(*v) for k, v in attr.items()}
+    cut = [len(F) // 3 * k // prims * 3 for k in range(prims + 1)]; parts = [{"attributes": at} for _ in range(prims)]
+    if index:
+        for p, a, b in zip(parts, cut, cut[1:]): p["indices"] = put(index, 1, [(v,) for v in F[a:b]])
+    if morph: parts[0]["targets"] = [{"POSITION": put("f", 3, [(0.0, 0.0, p[2] * k) for p in P])} for k in (0.1, 0.5)]
+    doc = {"asset": {"version": "2.0", "generator": "test_vfa.py"}, "meshes": [{"primitives": parts}], "bufferViews": views, "accessors": acc}; chan = []; samp = []
+    for b in range(bones):
+        k = [0.3 * b + 0.05 * j for j in range(keys)]; time = put("f", 1, [(j / 30,) for j in range(keys)]) if b % 4 == 0 else time
+        for path, nc, rows in (("rotation", 4, [(math.sin(a) * 0.6, math.sin(a) * 0.64, math.sin(a) * 0.48, math.cos(a)) for a in k]), ("translation", 3, [(a, 1.5, math.sin(a)) for a in k])):
+            chan.append({"sampler": len(samp), "target": {"node": b, "path": path}}); samp.append({"input": time, "output": put("f", nc, rows)})
+    if bones: doc["animations"] = [{"channels": chan, "samplers": samp}]
+    if picture: data.extend(bytes(-len(data) % 4)); views.append({"buffer": 0, "byteOffset": len(data), "byteLength": len(picture)}); data += picture; doc["images"] = [{"bufferView": len(views) - 1, "mimeType": "image/png"}]
+    data.extend(bytes(-len(data) % 4)); doc["buffers"] = [{"byteLength": len(data)}]
+    if edit: edit(doc)
+    return glb_join(doc, bytes(data))
+
+def t2_glb(work, quick):
+    import vfa2 as V2, vulp_ref as R
+    try: import _vulp as C
+    except ImportError:
+        check("vfa2 glb: the _vulp C extension is built", False, "not importable"); return
+    rnd = random.Random(99); n = 8 if quick else 12; S = V2.CODER_SCENE
+    def with_ref(f):                                       # with the reference decoders in place of the C ones
+        saved = V2._native; V2._native = R
+        try: return f()
+        finally: V2._native = saved
+    # 1. kinds of GLB file, in C and in the reference: (arguments, meshes, tables, model)
+    def sparse(doc): doc["accessors"][1]["sparse"] = {"count": 1}
+    cases = {"plain": ({}, 1, 0, 1), "one-byte vertex numbers": (dict(index="B"), 1, 0, 1), "four-byte vertex numbers": (dict(index="I", tangents=True), 1, 0, 1), "interleaved": (dict(interleave=True, tangents=True, colour="B"), 1, 0, 1),
+             "three parts": (dict(prims=3, colour="f"), 1, 0, 1), "no faces": (dict(index=None), 1, 0, 1), "skin and animation": (dict(skin=True, bones=5), 1, 12, 2), "morph targets": (dict(morph=True, colour="H"), 1, 0, 1),
+             "a picture inside": (dict(picture=rnd.randbytes(3000)), 1, 0, 1), "a sparse accessor": (dict(edit=sparse), 1, 0, 1)}
+    files = {k: glb_file(n, **v[0]) for k, v in cases.items()}; bad = []
+    for nm, d in files.items():
+        meshes, tables = V2._glb_arrays(d); got = len(meshes), len(tables)
+        if got != cases[nm][1:3]: bad.append(f"{nm}: {got} meshes and tables")
+        if cases[nm][0].get("prims", 1) != len(meshes[0][1]) and nm != "no faces": bad.append(f"{nm}: {len(meshes[0][1])} face lists")
+        x = V2._encode_glb_chunk(d, V2.CODER_LZ, None, 5)
+        if x[2] != S or x[3] != bytes((cases[nm][3],)): bad.append(f"{nm}: {x[3]} {x[5]}"); continue
+        for label, f in (("C", lambda g: g()), ("reference", with_ref)):
+            try:
+                if f(lambda: V2._scene_decode(x[3], x[4], len(d))) != d: bad.append(f"{nm}: {label}: wrong bytes")
+            except vx.VFAError as ex: bad.append(f"{nm}: {label}: {ex}")
+    check(f"vfa2 glb: C and the reference decode {len(files)} kinds of GLB file exactly", not bad, str(bad[:5]))
+    big = glb_file(40 if quick else 80, tangents=True, bones=12); x = V2._encode_glb_chunk(big, V2.CODER_LZ, None, 9); lz = len(C.lz_encode(big, 9))
+    check(f"vfa2 glb: less than two thirds of vulp-lz -9 on a {len(big):,}-byte model ({len(x[4]):,} B vs {lz:,} B)", x[2] == S and len(x[4]) * 3 < lz * 2)
+    # unit quaternions: one number of four is free; rows that are none, NaN and the like come back too
+    import math
+    def quat(k): a = k * 0.1; q = [math.sin(a) * 0.6, math.sin(a) * 0.64, math.sin(a) * 0.48, math.cos(a)]; return q[k // 50 % 4:] + q[:k // 50 % 4]
+    q = struct.pack("<2000f", *(x * (1 if k % 90 else 3) for k in range(500) for x in quat(k))); odd = bytearray(q)
+    for k in range(0, len(odd) - 4, 148): odd[k:k + 4] = struct.pack("<I", rnd.choice((0x7fc00001, 0x7f800000, 0xff800000, 0x80000000, 1, 0x7f7fffff, 0x3f800001)))
+    dbl = struct.pack("<2000d", *(x for k in range(500) for x in quat(k))); bad = []; sizes = {}
+    for nm, d, ty in (("unit", q, 0), ("odd", bytes(odd), 0), ("f64", dbl, 1), ("noise", rnd.randbytes(8000), 0)):
+        for role in (V2.ROLE_TRK, V2.ROLE_QUA):
+            lay = struct.pack("<7I", 0, role | ty << 8, 4, len(d) // (16 << ty), 0, 0, 1); e, rest = C.mesh_encode(d, lay); sizes[nm, role] = len(e)
+            for impl in (C, R):
+                if impl.mesh_decode(e, lay, rest, len(d)) != d: bad.append((nm, role, impl.__name__))
+    check("vfa2 glb: tracks of quaternions come back exactly, unit or not", not bad, str(bad)); a, b = (sizes["unit", k] for k in (V2.ROLE_TRK, V2.ROLE_QUA))
+    check(f"vfa2 glb: a track of unit quaternions is smaller as such ({b:,} B vs {a:,} B)", b * 10 < a * 9)
+    # 2. the archive: who gets vulp-scene, every mode round-trips, same bytes for any thread count
+    top = work / "glb_src"; shutil.rmtree(top, ignore_errors=True); d = top / "m"; d.mkdir(parents=True)
+    big = glb_file(24, tangents=True, skin=True, bones=8, seed=5); mid = glb_file(10, seed=6, bones=3); assert len(big) > 20_000 and 4096 < len(mid) < 1 << 14, (len(big), len(mid))
+    def wrong(doc): doc["accessors"][3]["byteOffset"] = 2
+    files = {"a_wave.glb": big, "b_note.txt": b"not a mesh\n" * 900, "c_copy.glb": big, "d_big.VRM": glb_file(25, index="I", interleave=True, prims=2), "e_mid.glb": mid, "f_old.glb": b"glTF\1\0\0\0" + big[8:], "g_index.glb": glb_file(24, edit=wrong),
+             "h_cut.glb": big[:-9000], "i_tiny.glb": glb_file(2), "j_head.glb": b"glTF\2\0\0\0" + b"\xff" * 9000, "k_empty.glb": b"", "l_wave.bin": glb_file(20), "m_json.glb": glb_join(b"{" * 9000, bytes(9000))}
+    for nm, b in files.items(): (d / nm).write_bytes(b)
+    def coder_of(arc):
+        with vx.open_container(str(arc)) as c:
+            c.unlock(None); return {e["path"].split("/")[-1]: {c.chunks[x[0]][3] for x in e["extents"]} for e in c.entries}
+    want = {"a_wave.glb", "c_copy.glb", "d_big.VRM", "e_mid.glb", "g_index.glb", "h_cut.glb"}; small = {k for k in want if len(files[k]) < 1 << 14}
+    for label, flags, names in (("--method cm", ["--method", "cm"], want), ("--glb on", ["--glb", "on"], want), ("--glb on --solid", ["--glb", "on", "--solid"], want - small),
+                                ("--glb on, 16 KiB chunks", ["--glb", "on", "--chunk-exp", "14"], small), ("--glb on --no-dedup", ["--glb", "on", "--no-dedup"], want),
+                                ("default", [], set()), ("--method cm --glb off", ["--method", "cm", "--glb", "off"], set())):
+        arc = work / "glb.vfa"; r = vfa("c", arc, "m", "--format", "vfa2", "--threads", "1", *flags, cwd=top)
+        if not check(f"vfa2 glb: 'vfa c {label}' creates an archive", r.returncode == 0, r.stderr[-300:]): continue
+        by = coder_of(arc)
+        check(f"vfa2 glb: {label}: vulp-scene is used for {len(names)} of the files", {k for k, v in by.items() if S in v} == names, str(by))
+        ok, why = extract_cmp(arc, d, work); check(f"vfa2 glb: {label}: 'vfa t' passes, extracts byte-identically", ok and vfa("t", arc).returncode == 0, why)
+        if names:
+            arc2 = work / "glb2.vfa"; vfa("c", arc2, "m", "--format", "vfa2", "--threads", "4", *flags, cwd=top)
+            check(f"vfa2 glb: {label}: 4 threads write the same bytes", arc.read_bytes() == arc2.read_bytes())
+    p = build2(work / "glb_enc.vfa", [("z/a.glb", big)], coder=V2.CODER_LZ, filt=None, glb=True, password=b"pw", kdf=(1, 8192, 1))
+    with vx.open_container(str(p)) as c:
+        c.unlock("pw"); check("vfa2 glb: encrypted archive", [x[3] for x in c.chunks] == [S] and b"".join(bytes(x) for x in c.iter_entry(next(e for e in c.entries if e["size"]))) == big)
+    # damaged payloads: refused with a VFAError, or the damage did not matter (the archive's checksum would catch other bytes)
+    cp, pay = V2._encode_glb_chunk(mid, V2.CODER_LZ, None, 5)[3:5]; bad = []; res = {"refused": 0, "decoded": 0}
+    for k in range(300 if quick else 3000):
+        m, how = mutate(pay, rnd); out = []
+        for f in (lambda g: g(), with_ref)[:2 if k % 10 == 0 else 1]:
+            try: out.append(f(lambda: V2._scene_decode(cp, m, len(mid)))); res["decoded"] += 1
+            except vx.VFAError: res["refused"] += 1; out.append(None)
+            except Exception as ex: bad.append((how, repr(ex)))
+        if len(set(out)) > 1: bad.append((how, "the decoders differ"))
+    check(f"vfa2 glb: damaged payloads are refused cleanly, by both decoders alike {res}", not bad and res["refused"], str(bad[:4]))
+    # damaged GLB files, and JSON that says odd things, are packed without an error and come back exactly
+    bad = []; kept = 0; size = int.from_bytes(mid[12:16], "little"); doc = json.loads(mid[20:20 + size]); data = mid[28 + size:]
+    values = (None, True, -1, 0, 1, 3, 2 ** 31, 2 ** 70, 1.5, 1e300, "", "VEC3", "x", [], {}, [0], [[]], {"a": 1}, 5121, 5126)
+    def spoil(x):                                          # one value somewhere in the JSON part is another one
+        while True:
+            keys = list(x) if isinstance(x, dict) else range(len(x)); k = rnd.choice(keys); v = x[k]
+            if not isinstance(v, (dict, list)) or not v or rnd.random() < 0.15: x[k] = rnd.choice(values); return
+            x = v
+    for k in range(600 if quick else 5000):
+        if k % 3: y = json.loads(json.dumps(doc)); [spoil(y) for _ in range(1 + k % 2)]; x = glb_join(y, data); how = f"JSON {k}"
+        else: x, how = mutate(mid, rnd)
+        try:
+            _, _, cid, cp2, pay2, _ = V2._encode_glb_chunk(x, V2.CODER_LZ, None, 1); kept += cid == S
+            if cid == S and V2._scene_decode(cp2, pay2, len(x)) != x: bad.append((how, "wrong bytes"))
+        except Exception as ex: bad.append((how, repr(ex)))
+    check(f"vfa2 glb: damaged GLB files are packed without an error and come back exactly ({kept} with vulp-scene)", not bad and kept, str(bad[:4]))
+    # files that would take long: accessors that overlap, many parts with many names, a huge JSON part
+    import time
+    view = {"bufferViews": [{"byteStride": 4}]}; over = [{"bufferView": 0, "componentType": 5121, "type": "VEC3", "count": 249000, "byteOffset": k % 4} for k in range(60000)]; t0 = time.time()
+    for x in (glb_join({**view, "accessors": over}, bytes(1000000)), glb_join(b"[" + b"{}," * 2000000 + b"{}]", bytes(4)), glb_join(b"[" * 3000000, bytes(4)), glb_join(b" " * (V2.GLB_JSON + 4), bytes(4)),
+              glb_join({"bufferViews": [{}], "accessors": [{"bufferView": 0, "componentType": 5126, "type": "VEC3", "count": 9}] * 2, "meshes": [{"primitives": [{"attributes": {"POSITION": 0, f"A{k % 9000}": 1}} for k in range(50000)]}]}, bytes(999))): V2._glb_arrays(x)
+    check(f"vfa2 glb: files made to be slow are read quickly ({time.time() - t0:.1f} s)", time.time() - t0 < 20)
+    # memory; appending; refusals by name
+    import vfa as V
+    large = work / "glb_large.glb"
+    with open(large, "wb") as fh: fh.write(mid[:300]); fh.truncate(40 << 20)
+    a = V.build_argparser().parse_args(["c", "x.vfa", "y", "--format", "vfa2", "--glb", "on", "--threads", "8", "--max-ram-mib", "6000"])
+    n1, n2 = (V._v2_workers(a, list(V.iter_tree([str(x)])), V2.CODER_LZ, 1 << 26) for x in (large, d / "a_wave.glb")); large.unlink()
+    check("vfa2 glb: the memory budget covers the largest GLB file", n1 < n2 and (n1 == 1 or n1 * ((128 << 20) + V2.mesh_model_bytes(40 << 20, 0)) <= 6000 << 20), f"{n1}, {n2} workers")
+    plain = work / "glb_app.vfa"; vfa("c", plain, "m/b_note.txt", "--format", "vfa2", cwd=top); vfa("a", plain, "m/d_big.VRM", "--glb", "on", cwd=top)
+    by = coder_of(plain); check("vfa2 glb: 'vfa a --glb on' appends a GLB chunk to an ordinary archive", by["d_big.VRM"] == {S} and by["b_note.txt"] == {V2.CODER_LZ}, str(by))
+    saved = V2.SCENE_MODELS; V2.SCENE_MODELS = (1,)
+    try: V2._scene_decode(cp, pay, len(mid)); check("vfa2 refuse: a reader without quaternions names the model", False, "accepted")
+    except vx.VFAError as ex: check("vfa2 refuse: a reader without quaternions names the model", "vulp-scene model 2" in str(ex), str(ex))
+    finally: V2.SCENE_MODELS = saved
+    for argv, why in ((["--format", "vfa2", "--method", "tans", "--glb", "on"], "--glb on needs"), (["--format", "vfa1", "--glb", "on"], "--format vfa2 only")):
+        r = vfa("c", work / "glb_no.vfa", "m/b_note.txt", *argv, cwd=top, expect=None)
+        check(f"vfa2 glb: '{' '.join(argv)}' is refused", r.returncode != 0 and why in r.stderr + r.stdout, r.stderr[-200:])
 
 def main():
     ap = argparse.ArgumentParser()
@@ -3166,7 +3325,7 @@ def main():
     ap.add_argument("--fuzz", type=int, default=None); ap.add_argument("--only"); ap.add_argument("--keep", action="store_true")
     a = ap.parse_args()
     groups = set(a.only.split(",")) if a.only else {"roundtrip", "sample", "encrypt", "append", "ra", "refuse", "paths",
-                                                     "fuzz", "determinism", "sfx", "signed", "codec", "native", "lz", "cm", "stl", "obj", "3mf", "ply", "fbx", "dedup", "checkpoint", "recovery", "create"}
+                                                     "fuzz", "determinism", "sfx", "signed", "codec", "native", "lz", "cm", "stl", "obj", "3mf", "ply", "fbx", "glb", "dedup", "checkpoint", "recovery", "create"}
     if a.big: groups.add("big")
     n = a.fuzz if a.fuzz is not None else (150 if a.quick else 600)
     work = pathlib.Path(tempfile.mkdtemp(prefix="vfa-test-"))
@@ -3186,7 +3345,7 @@ def main():
                  ("signed", lambda c: t_signed(work, c, "vfa2")), ("codec", lambda c: t2_codec(work, c)),
                  ("native", lambda c: t2_native(work, c)), ("lz", lambda c: t2_lz(work, c)),
                  ("cm", lambda c: t2_cm(work, c, a.quick)),
-                 ("stl", lambda c: t2_stl(work, a.quick)), ("obj", lambda c: t2_obj(work, a.quick)), ("3mf", lambda c: t2_3mf(work, a.quick)), ("ply", lambda c: t2_ply(work, a.quick)), ("fbx", lambda c: t2_fbx(work, a.quick)),
+                 ("stl", lambda c: t2_stl(work, a.quick)), ("obj", lambda c: t2_obj(work, a.quick)), ("3mf", lambda c: t2_3mf(work, a.quick)), ("ply", lambda c: t2_ply(work, a.quick)), ("fbx", lambda c: t2_fbx(work, a.quick)), ("glb", lambda c: t2_glb(work, a.quick)),
                  ("dedup", lambda c: t2_dedup(work, c)), ("checkpoint", lambda c: t2_checkpoint(work, c)), ("recovery", lambda c: t2_recovery(work, c, a.quick)), ("fuzz", lambda c: t2_fuzz(work, n, a.quick)),
                  ("create", lambda c: t_create(work, "vfa2")), ("big", lambda c: t_big(work, "vfa2"))],
     }

@@ -35,7 +35,7 @@
 
 #define NIN 7                       /* mixer inputs: six contexts and a bias */
 #define MAXID 64                    /* kinds of integers */
-#define NROLES 9
+#define NROLES 10
 #define NPICK 5                     /* kinds of numbers that pick() codes */
 #define S_SGN (MAXID * 64)          /* mixer weight sets, chosen by the kind of decision */
 #define S_TOP (S_SGN + MAXID)
@@ -56,7 +56,7 @@
 
 enum { F32, F64, I8, U8, I16, U16, I32, U32, I64 };         /* number types */
 static const uint8_t SIZE[9] = {4, 8, 1, 1, 2, 2, 4, 4, 8};
-enum { GEN, POS, NRM, UV, COL, TAN, BIN, TRK, EDG };         /* what an array means (see VFA2.md): numbers of any kind, positions, ... */
+enum { GEN, POS, NRM, UV, COL, TAN, BIN, TRK, EDG, QUA };        /* what an array means (see VFA2.md): numbers of any kind, positions, ... */
 
 static inline int64_t asr64(int64_t x, int k) { return x >= 0 ? x >> k : ~((~x) >> k); }   /* floor(x / 2^k) */
 static inline int32_t asr32(int32_t x, int k) { return x >= 0 ? x >> k : ~((~x) >> k); }
@@ -87,7 +87,7 @@ static inline uint32_t h64(int64_t v) { return hm((uint32_t)(uint64_t)v, (uint32
 typedef struct {                    /* one array of the layout */
     int role, ty, be, nc, mb, f32, ixd;  /* mb: mantissa bits, 0 for integers; f32: every F64 is exactly an F32 */
     uint32_t n, per; size_t off, step, size;        /* rows come in runs of per, step bytes apart; size of a row */
-    uint32_t eq[8], kh, rh, pc, fmask; int64_t pv[2], ps[3], score[8]; int sg, fine, ts[8][4];
+    uint32_t eq[8], kh, rh, pc, fmask; int64_t pv[2], ps[3], score[8]; int sg, fine, ts[8][5];
     int er[8], le[8], nz[8];        /* how far off predictions were (a bit length, in er 16 times that); signs of zeros */
 } Attr;
 typedef struct { uint32_t nf, arity; int ty, be, cnt, inv; size_t off, gap; } Seg;
@@ -620,9 +620,9 @@ static int array(Z *z, Attr *a, uint32_t rows)
     a->ixd = (int)(w >> 13 & 1); a->fine = (int)(w >> 14 & 1); w >>= 15;
                                                             /* ixd: each corner names a row; an array with the numbers follows. fine: unit vectors in full precision */
     a->nc = (int)(i = word(z)); a->n = word(z); a->off = word(z); a->step = word(z); a->per = word(z);
-    if (z->bad || w || a->role > EDG || a->ty > I64 || i < 1 || i > MAXNC || !a->n || a->n > z->n || !a->per || (rows && a->n != rows)
+    if (z->bad || w || a->role > QUA || a->ty > I64 || i < 1 || i > MAXNC || !a->n || a->n > z->n || !a->per || (rows && a->n != rows)
         || ((a->role == NRM || a->role == BIN) && (a->nc != 3 || a->ty > U16)) || (a->role == TAN && (a->nc < 3 || a->nc > 4 || a->ty > U16))
-        || (a->role == TRK && (a->ty > F64)) || (a->role == EDG && (a->nc != 1 || a->ty != I32 || a->ixd)) || (a->role == POS && (a->nc != 3 || a->ty > F64))) { z->bad = 1; return 0; }
+        || ((a->role == TRK || a->role == QUA) && a->ty > F64) || (a->role == QUA && a->nc != 4) || (a->role == EDG && (a->nc != 1 || a->ty != I32 || a->ixd)) || (a->role == POS && (a->nc != 3 || a->ty > F64))) { z->bad = 1; return 0; }
     a->size = (size_t)a->nc * SIZE[a->ty]; a->mb = a->ty == F32 ? 23 : a->ty == F64 ? 52 : 0;
     if (!a->step) a->step = a->size * a->per;
     if (a->off == NONE) a->off = z->next;                    /* right after the array before it in the layout */
@@ -654,10 +654,11 @@ static void track(Z *z, Attr *a)
 {
     static const int TY[3] = {1, 4, 2};
     uint32_t r, h, f[3];
-    int i, k;
+    int i, j, k, n, last;
     begin(z, a);
     for (r = 0; r < a->n && !z->bad; r++) {
         size_t p = at(a, r), s = SIZE[a->ty];
+        int64_t unit = ONE30 * ONE30, big = -1;
         f[0] = f[1] = f[2] = NONE; a->pc = 0;
         if (r) {
             h = hm(row_hash(z, a, r - 1), r > 1 ? row_hash(z, a, r - 2) : 0) >> 16 & a->fmask;
@@ -665,19 +666,29 @@ static void track(Z *z, Attr *a)
             z->fol[h] = r;
             if (a->nc > 1 && row_hit(z, a, r, f, TY, 3, 2, NULL)) continue;
         }
-        for (i = 0; i < a->nc && !z->bad; i++) {
-            int64_t v[3], alt[2], g[4], x, y, w;
-            int *ts = a->ts[i & 7], best = 0, na = 1, E = 1, e;
+        last = a->nc - 1;
+        if (a->role == QUA && r) for (i = 0; i < 4; i++) {      /* a unit quaternion: the number that was largest follows from the others */
+            int64_t x = abs64(to30(a, load(z, a, at(a, r - 1) + (size_t)i * s)));
+            if (x >= big) { big = x; last = i; }
+        }
+        for (j = 0; j < a->nc && !z->bad; j++) {
+            int64_t v[3], alt[2], g[5], x, y, w;
+            int *ts, best = 0, na = 1, E = 1, e;
+            i = j == a->nc - 1 ? last : j + (j >= last); ts = a->ts[i & 7]; n = 4;
             for (k = 0; k < 3; k++) { v[k] = r > (uint32_t)k ? load(z, a, at(a, r - 1 - (uint32_t)k) + (size_t)i * s) : k ? v[k - 1] : 0; e = expo(a, v[k]); if (e > E) E = e; }
             x = fix(a, v[0], E); y = fix(a, v[1], E); w = fix(a, v[2], E);
             g[0] = v[0]; g[1] = unfix(a, x + asr64(x - y, 1), E); g[2] = unfix(a, 2 * x - y, E); g[3] = unfix(a, 3 * x - 3 * y + w, E);
-            for (k = 1; k < 4; k++) if (ts[k] < ts[best]) best = k;
+            if (a->role == QUA && i == last && unit > 0) {
+                w = (int64_t)isqrt64((uint64_t)unit); g[n++] = from30(a, 2 * x - y < 0 ? -w : w);
+            }
+            for (k = 1; k < n; k++) if (ts[k] < ts[best]) best = k;
             alt[0] = v[0];
             if (a->nc > 1) { if (r > 1) alt[na++] = v[1]; }
             else if (f[1] != NONE) alt[na++] = load(z, a, at(a, f[1]));
             value(z, a, p + (size_t)i * s, i, alt, na, g[best], (uint32_t)best);
             x = load(z, a, p + (size_t)i * s);
-            for (k = 0; k < 4; k++) ts[k] += asr32((off_by(a, x, g[k]) - step_(a, x) + 12) * 16 - ts[k], 2);
+            if (a->role == QUA) { w = to30(a, x); unit = abs64(w) > ONE30 ? 0 : unit - w * w; }
+            for (k = 0; k < n; k++) ts[k] += asr32((off_by(a, x, g[k]) - step_(a, x) + 12) * 16 - ts[k], 2);
         }
     }
 }
@@ -1212,7 +1223,7 @@ static void mesh(Z *z)
     }
     for (i = 0; i < nca; i++) {
         Attr *C = &A[nva + i], *I = &X[i];
-        if (!z->nc || !array(z, C, 0) || C->role == POS || C->role == TRK || (!C->ixd && C->role != EDG && C->n != z->nc)) { z->bad = 1; goto done; }
+        if (!z->nc || !array(z, C, 0) || C->role == POS || C->role == TRK || C->role == QUA || (!C->ixd && C->role != EDG && C->n != z->nc)) { z->bad = 1; goto done; }
         if (C->ixd && (!array(z, I, z->nc) || I->ixd || I->role != GEN || I->nc != 1 || I->ty < I8 || I->ty > U32)) { z->bad = 1; goto done; }
     }
     z->ref = (uint32_t *)take(z, z->nv, 20, 255); z->order = (uint32_t *)take(z, z->nv, 4, 0); z->r2c = (uint32_t *)take(z, z->nv, 4, 255);
@@ -1310,7 +1321,7 @@ static void body(Z *z)
     while (z->lp < z->nlay && !z->bad) {
         uint32_t k = word(z);
         Attr a;
-        if (k == 0) { if (array(z, &a, 0) && !a.ixd) { if (a.role == TRK) track(z, &a); else { if (a.role == NRM || a.role > COL) a.role = GEN; table(z, &a); } } else z->bad = 1; }
+        if (k == 0) { if (array(z, &a, 0) && !a.ixd) { if (a.role == TRK || a.role == QUA) track(z, &a); else { if (a.role == NRM || a.role > COL) a.role = GEN; table(z, &a); } } else z->bad = 1; }
         else if (k == 1) mesh(z);
         else z->bad = 1;
     }

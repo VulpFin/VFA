@@ -61,6 +61,10 @@ vfa c models.vfa ./models --format vfa2 --ply on
 # extract. The extracted file is the same byte for byte. --method cm includes it; older VFA versions cannot extract those models.
 vfa c models.vfa ./models --format vfa2 --fbx on
 
+# GLB models (.glb, .vrm): about 40% less than vulp-lz gives if there are few pictures inside; pictures do not get smaller.
+# About 3 MB/s to create and 5 MB/s to extract. --method cm includes it; older VFA versions cannot extract those models.
+vfa c models.vfa ./models --format vfa2 --glb on
+
 # Add files to an existing archive (VFA1 or VFA2). In VFA2, a path that is already there is replaced.
 vfa a data.vfa ./more
 

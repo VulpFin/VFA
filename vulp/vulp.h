@@ -12,10 +12,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define VULP_VERSION 10              /* bump when the API grows or encoder output changes (2: vulp-lz, cdc;
+#define VULP_VERSION 11              /* bump when the API grows or encoder output changes (2: vulp-lz, cdc;
                                         3: optimal parser at levels 7-9; 4: vulp-cm; 5: vulp-stl; 6: vulp-obj;
                                         7: vulp-3mf; 8: recovery data;
-                                        9: vulp-mesh; 10: vulp-scene) */
+                                        9: vulp-mesh; 10: vulp-scene; 11: unit quaternions) */
 
 #define VULP_OK          0
 #define VULP_E_CORRUPT  -1           /* the encoded data is invalid; never "best effort" output */

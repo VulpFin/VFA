@@ -1,4 +1,4 @@
-# VFA2 container format: spec revision 9
+# VFA2 container format: spec revision 10
 
 VFA2 is VFA's chunked container. Revision 1 (M1) defined the container with the single coder `stored`. Revision 2
 (M3) added the `vulp-tans` coder, four filters, the `segmented` filter and the ROUTING record. Revision 3 (M4) adds
@@ -6,8 +6,9 @@ the `vulp-lz` coder (LZ77 with a local and a long-range match finder, tANS-coded
 content-defined dedup across chunks. Revision 4 (M5) adds the `vulp-cm` coder (bit-wise context mixing), an opt-in
 maximum-compression tier that decodes about 100× slower than vulp-lz. Revision 5 adds the `vulp-stl` coder for
 binary STL models. Revision 6 adds the `vulp-obj` coder for OBJ models. Revision 7 adds the `vulp-3mf` coder
-for 3MF models. Revision 8 adds the `vulp-mesh` coder for binary PLY models. **Revision 9 adds the `vulp-scene` coder
-for binary FBX models, and new kinds of array to the layouts of `vulp-mesh`.** The container itself is unchanged since revision 1: an older reader opens a newer archive and refuses, by name, exactly the chunks whose coder or filter it
+for 3MF models. Revision 8 adds the `vulp-mesh` coder for binary PLY models. Revision 9 adds the `vulp-scene` coder
+for binary FBX models, and new kinds of array to the layouts of `vulp-mesh`. **Revision 10 uses `vulp-scene` for GLB models
+too, and adds its model 2, which knows unit quaternions.** The container itself is unchanged since revision 1: an older reader opens a newer archive and refuses, by name, exactly the chunks whose coder or filter it
 lacks. Dedup needs no reader support at all; it is expressed with ordinary index extents.
 
 - `vfa2.py` implements it: `Writer2` for writing, `Archive2` for reading. The codecs are C (`vulp/vulp.c`, built by
@@ -104,7 +105,7 @@ Decoding a chunk: decrypt (if encrypted) → coder decode → inverse filter →
 | 5 | vulp-obj | u8 model (1) | Revision 6: see *vulp-obj*. Used with `--method cm` or `--obj on` |
 | 6 | vulp-3mf | u8 model (1) | Revision 7: see *vulp-3mf*. Used with `--method cm` or `--3mf on` |
 | 7 | vulp-mesh | u8 model (1) | Revision 8: see *vulp-mesh*. Used with `--method cm` or `--ply on` |
-| 8 | vulp-scene | u8 model (1) | Revision 9: see *vulp-scene*. Used with `--method cm` or `--fbx on` |
+| 8 | vulp-scene | u8 model (1; revision 10: 2) | Revision 9: see *vulp-scene*. Used with `--method cm`, `--fbx on` or `--glb on` |
 
 **Filters** (all size-preserving bijections in this revision: filtered size = `raw_size`):
 
@@ -516,7 +517,7 @@ vulp-3mf), then the mesh stream up to the end.
 | 1, V, C, S | V (1..256) arrays with a row per vertex, C (0..256) with a row per corner, S face lists |
 | V arrays | the first has role 1; all have the same number of rows |
 | S × { type, corners, faces, offset, gap } | type: number type (2..7), + 16 if big-endian, + 256 × size of the count (0, 1, 2, 4). + 32 (revision 9): the last vertex number of each face is stored with all its bits inverted; only for i32 without counts. corners: 3..255 for every face, or 0 if the counts (or the mesh stream, for + 32) say. A face is its count, its vertex numbers and gap other bytes |
-| C arrays | with as many rows as the faces have corners, unless + 8192 or role 8 says otherwise; no role 1 or 7 |
+| C arrays | with as many rows as the faces have corners, unless + 8192 or role 8 says otherwise; no role 1, 7 or 9 |
 
 An array is six numbers: role + 256 × number type + 4096 if big-endian + 8192 or 16384 (below); numbers per row (1..64); rows (at least 1); offset of
 the first row; step; rows per run. A run is that many rows without a gap between them; runs start `step` bytes apart.
@@ -530,7 +531,8 @@ the first row; step; rows per run. A run is that many rows without a gap between
 - Roles: 0 any numbers, 1 positions (three f32 or f64), 2 normals (three numbers of types 0..5), 3 texture coordinates,
   4 colours. Revision 9 adds 5 tangents (three or four numbers of types 0..5) and 6 binormals (three of them), 7 a track
   (a table of f32 or f64 that changes smoothly, such as animation keys; not in a mesh) and 8 edges (a corner array of i32, one
-  number per row, any number of rows: the corners at which the edges of the mesh start). Roles choose predictions, and never
+  number per row, any number of rows: the corners at which the edges of the mesh start). Revision 10 adds 9, a track of unit quaternions (a table of f32 or f64, four
+  numbers per row; not in a mesh). Roles choose predictions, and never
   change what is stored.
 
 Everything must lie inside the file, and no byte may be named twice. Bytes that are not named are the rest, in file order; the
@@ -550,7 +552,8 @@ and refuse the same damaged data. In outline:
 - Normals per corner (revision 9) are predicted from the face, from the point, or from the faces around the point that meet
   at less than 30 or 60 degrees, whichever did best lately. Tangents come from the texture coordinates, or from the same point
   or the corner before, turned into the plane of the normal; binormals are the cross product of normal and tangent.
-- A track is predicted by its last value, or by a line or a curve through the last ones.
+- A track is predicted by its last value, or by a line or a curve through the last ones. In a row of a unit quaternion, the
+  number that was largest in the row before comes last and is also predicted from the other three, whose squares add up to 1 with it.
 - Floats are predicted in fixed point with a common exponent and coded as distances between bit patterns. Nothing is rounded: every bit
   pattern comes back, including NaNs and -0. An f64 array whose numbers are all exactly f32 is coded as f32.
 - All arithmetic is on integers.
@@ -560,11 +563,12 @@ layout and the rest. Counts are checked against the file's size before anything 
 
 ### vulp-scene (coder 8)
 
-For a chunk that holds one whole file with many arrays, each of them possibly deflated, as in a binary FBX model. The arrays
+For a chunk that holds one whole file with many arrays, each of them possibly deflated, as in a binary FBX model, or not, as in a GLB model. The arrays
 are unpacked and sorted into an *image*, which vulp-mesh codes. The decoder makes the image, then packs the arrays again and
 puts the file together.
 
-**Params:** u8 model = 1, described here. A reader refuses any other model by number, and any other length. `raw_size`
+**Params:** u8 model = 1 or 2, described here. Model 2 (revision 10) is the same, but its layout may have arrays of role 9; the
+writer uses it only for those. A reader refuses any other model by number, and any other length. `raw_size`
 must be at most 2^28. The writer uses filter 0 with this coder.
 
 **Payload:** u32 size of the image, u32 size of the rest, u32 size of the layout, u32 number of parts, u8 flags; then one stream
@@ -592,7 +596,7 @@ length of the name (the first three are u64 if the u32 at byte 23 is 7500 or mor
 the node goes on, more nodes. A node whose end is 0 closes a list, and outside all nodes it ends the walk. Nodes that do not
 nest, or that leave the file, are refused. Other flags are refused.
 
-**Cost:** about 2 MB/s to pack and 4 to unpack. Memory: what vulp-mesh needs for the image, plus the image, the rest and the file.
+**Cost:** about 2 MB/s to pack and 4 to unpack for FBX, 3 and 5 for GLB. Memory: what vulp-mesh needs for the image, plus the image, the rest and the file.
 
 ## Writer behaviour (vfa.py / Writer2)
 
@@ -646,6 +650,12 @@ nest, or that leave the file, are refused. Other flags are refused.
   mesh, with the layers (normals, texture coordinates, tangents, binormals, colours, each with its index) and edges that fit it;
   all arrays of a mesh are in stream 1. Of the others, those of one name and type are one table and one stream. All else stays in
   stream 0, the rest. A file whose nodes do not nest gets no flag 1. vulp-scene is kept by the same rule as vulp-obj.
+- **`--glb auto|on|off`** decides about vulp-scene for GLB files in the same way. A file counts as GLB if its name ends in `.glb`
+  or `.vrm` and it starts with `glTF` and version 2; the size limits are those of `--obj`. The JSON part (up to 8 MiB) says where the arrays
+  are. Primitives that share their `POSITION` are one mesh, with their triangle lists as its face lists and all attributes and
+  morph targets of as many rows as its arrays. Animation times and values are tracks, rotations in f32 those of unit
+  quaternions; tracks and other arrays outside meshes are collected in streams by kind and type. All else stays in stream 0:
+  the JSON part, pictures, and whatever is odd, sparse, packed with Draco or meshopt, or already part of another array. The flags are 0.
 - **Filter:** `--filter auto` (default) or a forced filter (`none`, `delta:N`, `shuffle:K`, `bitshuffle:K`,
   `bcj-x86`, `bcj-arm64`). Auto routing:
   1. The chunk is cut into *units* at file boundaries: a file piece of 256 KiB or more is its own unit (split at
@@ -901,7 +911,7 @@ during a repair.
 | `10e–111` | footer CRC32 |
 | `112–116` | `/VFA2` |
 
-## Known limits of revision 9
+## Known limits of revision 10
 
 - **vulp-lz is a zstd-class coder, not an LZMA-class one.** Its sequences are tANS-coded per stream with no context
   modelling, so on text it stays a few percent behind xz -9e (see BENCHMARKS.md). `--method cm` closes that gap
@@ -909,9 +919,11 @@ during a repair.
 - **vulp-cm decodes as slowly as it encodes**, and needs as much memory (55 MiB at the default table size,
   220 MiB at `--level 7`+). It never helps already-compressed data (installers, media), which the writer then keeps
   on vulp-lz.
-- **vulp-stl covers binary STL, vulp-obj OBJ, vulp-3mf 3MF, vulp-mesh binary PLY and vulp-scene binary FBX only.** Other 3D
-  formats (text STL, text PLY, text FBX, GLB) use the ordinary coders.
-- **vulp-scene does not look into pictures inside an FBX file**, and leaves a file that is cut short to the ordinary coder.
+- **vulp-stl covers binary STL, vulp-obj OBJ, vulp-3mf 3MF, vulp-mesh binary PLY, and vulp-scene binary FBX and GLB only.** Other 3D
+  formats (text STL, text PLY, text FBX, glTF in several files) use the ordinary coders.
+- **vulp-scene does not make pictures inside FBX and GLB files smaller** (many GLB files are mostly pictures), nor GLB models
+  packed with Draco or meshopt. Triangles without vertex numbers are coded as plain vertices. An FBX file that is cut short is left to
+  the ordinary coder.
 - **vulp-mesh gains little on Gaussian splats** (about 4%), whose numbers are mostly noise; packed (compressed) splats stay
   with the ordinary coder. It does not notice positions that were rounded to a decimal grid, which costs up to a third of
   the possible size for some models.
