@@ -1648,6 +1648,11 @@ def t2_recovery(work, corpus, quick):
     check(f"vfa2 recovery: random damage gives the original or a refusal {stats}", not bad and all(stats.values()), str(bad[:5]))
     mine = RC.Layout.plan(foot(500), 5); head = lambda g: RC.HEAD.pack(RC.MAGIC, 1, 2, 9, 5, g, 0, mine.footer, 0)
     check("vfa2 recovery: a packet that claims more groups than there are blocks is ignored", RC.Layout.parse(head(1)) is not None and RC.Layout.parse(head(2)) is None and RC.Layout.parse(head(10 ** 8)) is None)
+    import types
+    real = RC.shutil; RC.shutil = types.SimpleNamespace(disk_usage=lambda p: types.SimpleNamespace(free=len(full) - 1)); b = bytearray(full); b[-9] ^= 1
+    try: r = repair(bytes(b))
+    finally: RC.shutil = real
+    check("vfa2 recovery: too little space for the repaired copy is said before it is written", "Not enough free space" in str(r) and not o.stat().st_size, str(r)[:200])
     # 5. without the C codec: the same bytes
     code = ("import sys; sys.path.insert(0, sys.argv[1]); sys.modules['_vulp'] = None\nimport vfa2, vfa2_recovery as RC; assert not vfa2.NATIVE\n"
             "with open(sys.argv[2], 'r+b') as f: RC.add(f, 20)\n"
@@ -1679,6 +1684,11 @@ def t2_recovery(work, corpus, quick):
         b = scribble(with_, d / f"pk{what}.vfa", (at, 4)); t = vfa("t", b, expect=None); a = vfa("a", b, corpus.name, cwd=corpus.parent, expect=None if what == "last" else 0); r = vfa("r", scribble(with_, b, (at, 4)))
         check(f"vfa2 recovery: damage in the {what} packet: 't' reports it, 'r' renews it" + (", 'a' asks for that" if what == "last" else ""), t.returncode == 1 and "DAMAGED" in t.stdout
               and (d / f"pk{what}.repaired.vfa").read_bytes() == ref and (what == "first" or (a.returncode and "vfa r" in a.stderr)) and extract_cmp(b, corpus, work)[0], t.stdout[-200:] + a.stderr[-200:])
+    few = d / "few.vfa"; (d / "one").write_bytes(b"x" * 99); vfa("c", few, "one", "--format", "vfa2", "--recovery", "5", cwd=d); whole = few.read_bytes(); lay = RC.Layout.plan(whole[-66:], 5); res = []
+    for places, front in (([(50 + i * lay.packet, 4) for i in range(lay.packets)], True), ([(0, lay.size - 5)], False)):
+        t = vfa("t", scribble(few, few, *places), expect=None); r = vfa("r", few, expect=None); res.append(t.returncode == 1 and "no packet of it is usable" in t.stdout and ("vfa rr" in t.stdout) == ("vfa rr" in r.stderr) == front and "itself is undamaged" in r.stderr)
+        if front: vfa("rr", few); res.append(few.read_bytes() == whole)
+    check("vfa2 recovery: 't' reports it when every packet is damaged, and 'rr' makes them anew", all(res), str(res) + t.stdout[-200:] + r.stderr[-200:])
     c = d / "rr.vfa"; shutil.copyfile(without, c); r = vfa("rr", c, "10"); same = c.read_bytes() == ref; vfa("rr", c); five = vfa("l", c).stdout; vfa("rr", scribble(with_, c, (len(ref) - len(without.read_bytes()) - 50, 4)), "10"); renewed = c.read_bytes() == ref; vfa("rr", c, "0")
     check("vfa2 recovery: 'rr' adds, changes, renews and removes recovery data", same and renewed and "Recovery data: 5%" in five and c.read_bytes() == without.read_bytes() and not list(d.glob("*.tmp")))
     extra = d / "extra"; extra.mkdir(); (extra / "new.bin").write_bytes(rnd.randbytes(40_000)); c1, c2, c3 = d / "a1.vfa", d / "a2.vfa", d / "a3.vfa"
@@ -1703,8 +1713,21 @@ def t2_recovery(work, corpus, quick):
             with vx.open_container(str(exe)) as c: ok = c.stub_bytes == stub.read_bytes() and c.recovery is not None and (c.manifest or {}).get("name") == (None if mode == "sfx" else "T") and c.verify_digest()
         n = exe.stat().st_size; bx = scribble(exe, d / f"{mode}_b.exe", (n - 88 - 5000, 5000)); r2 = vfa("r", bx, expect=None); out = d / f"{mode}_b.repaired.exe"; x = d / f"{mode}_x"
         r3 = subprocess.run([PY, str(HERE / "sfx_stub.py"), "--from-file", str(out), "-o", str(x)], capture_output=True, text=True)
-        check(f"vfa2 recovery: {mode.upper()} keeps it, stubs find program, manifest and archive, and a damaged or cut-off one is repaired", ok and whole.exists() and whole.read_bytes() == b[:-88] and out.exists() and out.read_bytes() == b
+        check(f"vfa2 recovery: {mode.upper()} keeps it, stubs find program, manifest and archive, and a damaged or cut-off one is repaired", ok and whole.exists() and whole.read_bytes() == b and out.exists() and out.read_bytes() == b
               and r3.returncode == 0 and (x / "app/inner.exe").read_bytes() == (src / "inner.exe").read_bytes() and "does not cover the program" in r2.stdout, r.stderr[-200:] + r2.stderr[-300:] + r3.stderr[-200:])
+        # damage that also hits what stands around the archive: the archive is repaired all the same
+        with vx.open_container(str(exe)) as c: arc0 = c.arc_start
+        def around(tag, *places):
+            out = d / f"{mode}_{tag}.repaired.exe"; r = vfa("r", scribble(exe, d / f"{mode}_{tag}.exe", *places), expect=None)
+            return r, out.read_bytes() if out.exists() else b""
+        r5, o5 = around("end", (n - 100, 100)); r6, o6 = around("cookie", (n - 88, 20)); got = [o5 == b, o6 == b]
+        r9, o9 = around("field", (n - 60, 4)); got.append(r9.returncode == 0 and "do not match the program" in r9.stdout and not o9)
+        r9, o9 = around("field2", (n - 60, 4), (arc0 + 70, 4)); got.append("do not match the program" in r9.stdout and o9[:-88] == b[:-88]); got.append("do not match" not in vfa("r", exe).stdout)
+        short = d / f"{mode}_short.exe"; short.write_bytes(b[:-88]); vfa("r", short); got.append((d / f"{mode}_short.repaired.exe").exists() and (d / f"{mode}_short.repaired.exe").read_bytes() == b)
+        if mode == "sfi":                                 # the manifest itself is not covered, and that is said
+            r7, o7 = around("settings", (arc0 - 60, 200)); r8, o8 = around("settings2", (arc0 - 8, 8))
+            got += [o7[:arc0 - 60] == b[:arc0 - 60] and o7[arc0:] == b[arc0:] and "manifest" in r7.stdout, r8.returncode == 0 and "No damage" in r8.stdout and "manifest" in r8.stdout and not o8]
+        check(f"vfa2 recovery: {mode.upper()} with damage to the manifest or to the end of the file, too: the archive is repaired", all(got), f"{got} {r5.stderr[-200:]}{r6.stderr[-200:]}")
 
 # ================================================================ VFA2 M4: vulp-lz + cross-chunk dedup
 

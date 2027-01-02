@@ -815,8 +815,9 @@ checks all packets.
 3. It computes the lost blocks, then writes the packets anew. The result must match the SHA-256 digest in the footer;
    otherwise it is deleted. So a repair gives back exactly the original archive, or an error.
 
-**Limits.** The program and the manifest of an SFX or SFI are not covered; they are copied as they are. If more is damaged
-than can be repaired, nothing is written. Recovery data is against accidents: like the digest, anyone who changes an archive
+**Limits.** The program and the manifest of an SFX or SFI are not covered; they are copied as they are, and damage to them does
+not prevent the repair of the archive. (The copy of the program's PyInstaller cookie that `pack_sfi` puts after some archives is
+made anew if it is damaged or cut off.) If more is damaged than can be repaired, nothing is written. Recovery data is against accidents: like the digest, anyone who changes an archive
 can make it anew (see the next section).
 
 **Cost** (measured, 2 GB, 4 cores, `--recovery 5`): 2.4 s more to create, 9 s to repair 90 MB of damage, and about 128 MiB of
