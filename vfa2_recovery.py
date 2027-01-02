@@ -328,7 +328,8 @@ def repair(path, out, name) -> dict:
     with open(path, "rb") as f:
         s = Survey(f); lay = s.lay
         if lay is None:
-            raise VFAError("No usable recovery data was found in this file." + (" But the archive itself is undamaged." if _verified(path) else ""))
+            f.seek(0); anew = f" 'vfa rr {path}' makes new recovery data for it." if f.read(len(MAGIC)) in (MAGIC, b"VFA2") else ""
+            raise VFAError("No usable recovery data was found in this file." + (" But the archive itself is undamaged." + anew if _verified(path) else ""))
         gone = s.beyond(); lost = sum(map(len, s.lost.values())); groups_gone = s.known.count(0)
         report = {"layout": lay, "blocks": lost, "packets": s.damaged_packets, "program": False, "manifest": False}
         if gone:

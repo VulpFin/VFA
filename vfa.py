@@ -1254,7 +1254,11 @@ def _test_recovery(c) -> bool:
     if not c.arc_start: return True
     with open(c.path, "rb") as f:
         s = vfa2_recovery.Survey(f, blocks=False, footer=c.buf[c.footer_pos:c.footer_pos + vfa2.FOOTER_SIZE])
-    if s.lay is None: return True                          # an ordinary self-extractor
+    if s.lay is None:
+        front = c.buf[:4] == vfa2_recovery.MAGIC; tail = vfa2_recovery.TAIL_MAGIC
+        if not front and c.buf[max(0, c.stub_end - len(tail)):c.stub_end] != tail: return True      # an ordinary self-extractor
+        print("Recovery data: DAMAGED, no packet of it is usable. The files are not affected." + (f" 'vfa rr {c.path}' makes it anew." if front else ""))
+        return False
     if s.damaged_packets:
         print(f"Recovery data: DAMAGED, {s.damaged_packets} of {s.lay.packets} packets. The files are not affected; 'vfa r' makes it whole again.")
         return False

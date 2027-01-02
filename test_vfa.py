@@ -1684,6 +1684,11 @@ def t2_recovery(work, corpus, quick):
         b = scribble(with_, d / f"pk{what}.vfa", (at, 4)); t = vfa("t", b, expect=None); a = vfa("a", b, corpus.name, cwd=corpus.parent, expect=None if what == "last" else 0); r = vfa("r", scribble(with_, b, (at, 4)))
         check(f"vfa2 recovery: damage in the {what} packet: 't' reports it, 'r' renews it" + (", 'a' asks for that" if what == "last" else ""), t.returncode == 1 and "DAMAGED" in t.stdout
               and (d / f"pk{what}.repaired.vfa").read_bytes() == ref and (what == "first" or (a.returncode and "vfa r" in a.stderr)) and extract_cmp(b, corpus, work)[0], t.stdout[-200:] + a.stderr[-200:])
+    few = d / "few.vfa"; (d / "one").write_bytes(b"x" * 99); vfa("c", few, "one", "--format", "vfa2", "--recovery", "5", cwd=d); whole = few.read_bytes(); lay = RC.Layout.plan(whole[-66:], 5); res = []
+    for places, front in (([(50 + i * lay.packet, 4) for i in range(lay.packets)], True), ([(0, lay.size - 5)], False)):
+        t = vfa("t", scribble(few, few, *places), expect=None); r = vfa("r", few, expect=None); res.append(t.returncode == 1 and "no packet of it is usable" in t.stdout and ("vfa rr" in t.stdout) == ("vfa rr" in r.stderr) == front and "itself is undamaged" in r.stderr)
+        if front: vfa("rr", few); res.append(few.read_bytes() == whole)
+    check("vfa2 recovery: 't' reports it when every packet is damaged, and 'rr' makes them anew", all(res), str(res) + t.stdout[-200:] + r.stderr[-200:])
     c = d / "rr.vfa"; shutil.copyfile(without, c); r = vfa("rr", c, "10"); same = c.read_bytes() == ref; vfa("rr", c); five = vfa("l", c).stdout; vfa("rr", scribble(with_, c, (len(ref) - len(without.read_bytes()) - 50, 4)), "10"); renewed = c.read_bytes() == ref; vfa("rr", c, "0")
     check("vfa2 recovery: 'rr' adds, changes, renews and removes recovery data", same and renewed and "Recovery data: 5%" in five and c.read_bytes() == without.read_bytes() and not list(d.glob("*.tmp")))
     extra = d / "extra"; extra.mkdir(); (extra / "new.bin").write_bytes(rnd.randbytes(40_000)); c1, c2, c3 = d / "a1.vfa", d / "a2.vfa", d / "a3.vfa"
