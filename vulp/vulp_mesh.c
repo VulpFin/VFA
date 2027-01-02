@@ -60,7 +60,7 @@ enum { GEN, POS, NRM, UV, COL, TAN, BIN, TRK, EDG, QUA };        /* what an arra
 
 static inline int64_t asr64(int64_t x, int k) { return x >= 0 ? x >> k : ~((~x) >> k); }   /* floor(x / 2^k) */
 static inline int32_t asr32(int32_t x, int k) { return x >= 0 ? x >> k : ~((~x) >> k); }
-static inline int64_t abs64(int64_t x) { return x < 0 ? -x : x; }
+static inline int64_t abs64(int64_t x) { return x < 0 ? (int64_t)(0 - (uint64_t)x) : x; }        /* INT64_MIN stays as it is */
 static inline int32_t wclamp(int32_t w) { return w > (1 << 23) ? (1 << 23) : w < -(1 << 23) ? -(1 << 23) : w; }
 static int bitlen(uint64_t v) { int n = 0; while (v >> 8) { n += 8; v >>= 8; } while (v) { n++; v >>= 1; } return n; }
 

@@ -1330,6 +1330,10 @@ FP_INSN = re.compile(r"\b(v?(add|sub|mul|div|sqrt|min|max|rcp|rsqrt|round|cmp|co
                      r"v?cvt\w+|vfn?m(add|sub)\w+|f(ld|st|stp|add|addp|sub|subp|subr|mul|mulp|div|divp|divr|ild|ist|istp|isttp|"
                      r"com|comp|ucom|ucomi|comi|sqrt|abs|chs|xch|init|ninit|ldz|ld1|rndint|scale|prem|sin|cos|patan|yl2x)\w*)\b")
 
+def fp_insn(line: str):
+    """The floating-point instruction in a line of disassembly, if any. Jump targets do not count: "fadd" is also an address."""
+    return FP_INSN.search(re.sub(r"\b[0-9a-f]+ <[^>]*>", "", line.split("\t", 2)[-1] if "\t" in line else line))
+
 def strip_c_comments(src: str) -> str:
     return re.sub(r"//[^\n]*|/\*.*?\*/", " ", src, flags=re.S)
 
@@ -1486,7 +1490,7 @@ def t2_native(work, corpus):
         r = subprocess.run(cmd, capture_output=True, text=True, env=env)
         if r.returncode != 0 or len(r.stdout) < 1000: continue
         found = sorted({m.group(0) for line in r.stdout.splitlines() if "\t" in line or label.startswith("msvc")
-                        for m in [FP_INSN.search(line.split("\t", 2)[-1] if "\t" in line else line)] if m})
+                        for m in [fp_insn(line)] if m})
         scanned += 1
         check(f"native: no floating-point instructions in {src} compiled by {label}", not found, str(found[:10]))
     if not scanned: skip("native: floating-point instruction scan", "no disassembler (objdump / dumpbin) found")
@@ -1500,8 +1504,9 @@ def t2_native(work, corpus):
             import build_vulp; cmd = [build_vulp.msvc_tool(env, "dumpbin") or "dumpbin", "/disasm", str(pobj)]
         else: cmd = ["objdump", "-d", "--no-show-raw-insn", str(pobj)]
         out = subprocess.run(cmd, capture_output=True, text=True, env=env).stdout if pobj.exists() else ""
-        found = {m.group(0) for line in out.splitlines() for m in [FP_INSN.search(line.split("\t", 2)[-1] if "\t" in line else line)] if m}
+        found = {m.group(0) for line in out.splitlines() for m in [fp_insn(line)] if m}
         check(f"native: FP-instruction scan self-test flags real floating point ({label}: {sorted(found)[:4]})", bool(found))
+        check("native: FP-instruction scan self-test ignores a jump to an address that spells one", not fp_insn("    eec1:\tjne    fadd <value+0x168d>") and bool(fp_insn("    eec1:\tfadd   %st(1),%st")))
         check("native: source lint self-test flags 'double' / <math.h>", bool(FP_TYPES.search("static double x;")) and
               bool(FP_TYPES.search("#include <math.h>")) and not FP_TYPES.search("uint32_t doubled_count;"))
     # 4. sanitizer build (gcc/clang -fsanitize=address,undefined): encoder digest + decoder fuzz must be clean
@@ -2891,6 +2896,11 @@ def t2_ply(work, quick):
             try: impl.mesh_decode(*a); strict.append(f"{impl.__name__} accepted {what}")
             except ValueError: pass
     check("vfa2 ply: payloads, layouts and rests that do not fit are refused (C and reference)", not strict, str(strict))
+    # 64-bit numbers with a value per vertex, among them the smallest one, which has no opposite
+    n = 60; f = [t for i in range(51) if i % 8 < 7 for t in ((i, i + 1, i + 8), (i + 1, i + 9, i + 8))]; end = 0xffffffff
+    d = b"".join(struct.pack("<3f", i % 8, i // 8, 0) for i in range(n)) + b"".join(struct.pack("<q", (5, -1 << 63, 5, 7, -1 << 63)[i % 5]) for i in range(n)) + b"".join(struct.pack("<3H", *t) for t in f)
+    l = struct.pack("<21I", 1, 2, 0, 1, 1, 3, n, end, 0, 1, 8 << 8, 1, n, end, 0, 1, 5, 3, len(f), end, 0); x = C.mesh_encode(d, l)
+    check("vfa2 ply: the smallest 64-bit number as a neighbour (C and reference)", x is not None and C.mesh_decode(x[0], l, x[1], len(d)) == d == bytes(R.mesh_decode(x[0], l, x[1], len(d))))
     crash = []; disagree = []; stats = {"refused": 0, "identical": 0, "different": 0}; tiny = []
     for kw in (dict(normals=True, colour=True), dict(quads="mix", uv=True), dict(wedge=True), dict(split=True, real="double", normals=True)):
         d = ply_file(3, **kw); l = next(V2._ply_layouts(d)); tiny.append((d, l, *C.mesh_encode(d, l)))
