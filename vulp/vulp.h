@@ -12,9 +12,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define VULP_VERSION 8               /* bump when the API grows or encoder output changes (2: vulp-lz, cdc;
+#define VULP_VERSION 9               /* bump when the API grows or encoder output changes (2: vulp-lz, cdc;
                                         3: optimal parser at levels 7-9; 4: vulp-cm; 5: vulp-stl; 6: vulp-obj;
-                                        7: vulp-3mf; 8: recovery data) */
+                                        7: vulp-3mf; 8: recovery data;
+                                        9: vulp-mesh) */
 
 #define VULP_OK          0
 #define VULP_E_CORRUPT  -1           /* the encoded data is invalid; never "best effort" output */
@@ -99,6 +100,17 @@ int vulp_obj_decode(const uint8_t *in, size_t in_len, uint8_t *out, size_t n);
 #define VULP_ZIP_MAXRAW     ((size_t)1 << 28)
 int vulp_deflate(const uint8_t *in, size_t n, int method, uint8_t *out, size_t cap, size_t *out_len);
 int vulp_deflate_find(const uint8_t *in, size_t n, const uint8_t *want, size_t want_len);
+
+/* Meshes and tables of numbers in binary files ("vulp-mesh", coder 7, vulp_mesh.c). lay describes where the arrays are
+ * in the file (VFA2.md, "vulp-mesh"); the bytes it does not name go to rest (room for n) and come back from it. The
+ * encoder takes any bytes and returns VULP_E_SPACE for a layout that does not fit them. Memory: at most 41 MiB of
+ * tables, plus 13 bytes per byte of the file. The payload and rest must be used up exactly. */
+#define VULP_MESH_MODEL     1
+#define VULP_MESH_MAXRAW    ((size_t)1 << 28)
+int vulp_mesh_encode(const uint8_t *in, size_t n, const uint8_t *lay, size_t nlay, uint8_t *out, size_t cap, size_t *out_len,
+                     uint8_t *rest, size_t *rest_len);
+int vulp_mesh_decode(const uint8_t *in, size_t in_len, const uint8_t *lay, size_t nlay, const uint8_t *rest, size_t nrest,
+                     uint8_t *out, size_t n);
 
 /* Content-defined chunking (gear rolling hash) for the writer's cross-chunk dedup. Writes segment END offsets to
  * cuts (at most max_cuts) and returns how many; the last cut is always n (for n > 0). Encoder only. */

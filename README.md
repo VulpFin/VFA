@@ -53,6 +53,10 @@ vfa c models.vfa ./models --format vfa2 --obj on
 # inside. Slower: 1 to 2 MB/s. The extracted file is the same byte for byte. --method cm includes it.
 vfa c models.vfa ./models --format vfa2 --3mf on
 
+# Binary PLY models: meshes take less than half the size that vulp-lz gives, point clouds about 20% less. About 4 MB/s to
+# create and 6 MB/s to extract. --method cm includes it; older VFA versions cannot extract those models.
+vfa c models.vfa ./models --format vfa2 --ply on
+
 # Add files to an existing archive (VFA1 or VFA2). In VFA2, a path that is already there is replaced.
 vfa a data.vfa ./more
 

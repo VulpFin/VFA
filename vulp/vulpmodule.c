@@ -265,6 +265,49 @@ static PyObject *py_obj_decode(PyObject *self, PyObject *args)
     return res;
 }
 
+static PyObject *py_mesh_encode(PyObject *self, PyObject *args)
+{
+    Py_buffer in, lay;
+    int rc;
+    PyObject *res, *rest;
+    size_t cap, out_len = 0, rest_len = 0;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "y*y*", &in, &lay)) return NULL;
+    if (in.len > MAX_IN) { PyBuffer_Release(&in); PyBuffer_Release(&lay); return err(VULP_E_PARAM); }
+    cap = (size_t)in.len + 4096;                     /* only output smaller than the input is useful */
+    res = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)cap); rest = PyBytes_FromStringAndSize(NULL, in.len);
+    if (!res || !rest) { Py_XDECREF(res); Py_XDECREF(rest); PyBuffer_Release(&in); PyBuffer_Release(&lay); return NULL; }
+    Py_BEGIN_ALLOW_THREADS
+    rc = vulp_mesh_encode((const uint8_t *)in.buf, (size_t)in.len, (const uint8_t *)lay.buf, (size_t)lay.len,
+                          (uint8_t *)PyBytes_AS_STRING(res), cap, &out_len, (uint8_t *)PyBytes_AS_STRING(rest), &rest_len);
+    Py_END_ALLOW_THREADS
+    PyBuffer_Release(&in); PyBuffer_Release(&lay);
+    if (rc != VULP_OK) { Py_DECREF(res); Py_DECREF(rest); if (rc == VULP_E_SPACE) Py_RETURN_NONE; return err(rc); }
+    if (_PyBytes_Resize(&res, (Py_ssize_t)out_len) < 0) { Py_DECREF(rest); return NULL; }
+    if (_PyBytes_Resize(&rest, (Py_ssize_t)rest_len) < 0) { Py_DECREF(res); return NULL; }
+    return Py_BuildValue("(NN)", res, rest);
+}
+
+static PyObject *py_mesh_decode(PyObject *self, PyObject *args)
+{
+    Py_buffer in, lay, rest;
+    Py_ssize_t n;
+    int rc;
+    PyObject *res;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "y*y*y*n", &in, &lay, &rest, &n)) return NULL;
+    res = n < 0 || n > MAX_IN ? err(VULP_E_PARAM) : PyBytes_FromStringAndSize(NULL, n);
+    if (res) {
+        Py_BEGIN_ALLOW_THREADS
+        rc = vulp_mesh_decode((const uint8_t *)in.buf, (size_t)in.len, (const uint8_t *)lay.buf, (size_t)lay.len,
+                              (const uint8_t *)rest.buf, (size_t)rest.len, (uint8_t *)PyBytes_AS_STRING(res), (size_t)n);
+        Py_END_ALLOW_THREADS
+        if (rc != VULP_OK) { Py_DECREF(res); res = err(rc); }
+    }
+    PyBuffer_Release(&in); PyBuffer_Release(&lay); PyBuffer_Release(&rest);
+    return res;
+}
+
 static PyObject *py_deflate(PyObject *self, PyObject *args)
 {
     Py_buffer in;
@@ -359,6 +402,8 @@ static PyMethodDef methods[] = {
     {"stl_probe", py_stl_probe, METH_VARARGS, "stl_probe(records) -> decimals that suit these 50-byte records, -1 if not triangles"},
     {"stl_encode", py_stl_encode, METH_VARARGS, "stl_encode(data, decimals, prefix, triangles) -> bytes, or None if it would not be smaller"},
     {"stl_decode", py_stl_decode, METH_VARARGS, "stl_decode(payload, raw_size, decimals, prefix, triangles) -> bytes (ValueError if corrupt)"},
+    {"mesh_encode", py_mesh_encode, METH_VARARGS, "mesh_encode(data, layout) -> (bytes, bytes the layout does not name), or None if it does not fit"},
+    {"mesh_decode", py_mesh_decode, METH_VARARGS, "mesh_decode(payload, layout, rest, raw_size) -> bytes (ValueError if corrupt)"},
     {"obj_encode", py_obj_encode, METH_VARARGS, "obj_encode(data, syntax=0) -> bytes, or None if it would not be smaller"},
     {"obj_decode", py_obj_decode, METH_VARARGS, "obj_decode(payload, raw_size) -> bytes (ValueError if corrupt)"},
     {"deflate", py_deflate, METH_VARARGS, "deflate(data, method, size) -> bytes (ValueError unless there are exactly size)"},
