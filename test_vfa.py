@@ -1703,8 +1703,18 @@ def t2_recovery(work, corpus, quick):
             with vx.open_container(str(exe)) as c: ok = c.stub_bytes == stub.read_bytes() and c.recovery is not None and (c.manifest or {}).get("name") == (None if mode == "sfx" else "T") and c.verify_digest()
         n = exe.stat().st_size; bx = scribble(exe, d / f"{mode}_b.exe", (n - 88 - 5000, 5000)); r2 = vfa("r", bx, expect=None); out = d / f"{mode}_b.repaired.exe"; x = d / f"{mode}_x"
         r3 = subprocess.run([PY, str(HERE / "sfx_stub.py"), "--from-file", str(out), "-o", str(x)], capture_output=True, text=True)
-        check(f"vfa2 recovery: {mode.upper()} keeps it, stubs find program, manifest and archive, and a damaged or cut-off one is repaired", ok and whole.exists() and whole.read_bytes() == b[:-88] and out.exists() and out.read_bytes() == b
+        check(f"vfa2 recovery: {mode.upper()} keeps it, stubs find program, manifest and archive, and a damaged or cut-off one is repaired", ok and whole.exists() and whole.read_bytes() == b and out.exists() and out.read_bytes() == b
               and r3.returncode == 0 and (x / "app/inner.exe").read_bytes() == (src / "inner.exe").read_bytes() and "does not cover the program" in r2.stdout, r.stderr[-200:] + r2.stderr[-300:] + r3.stderr[-200:])
+        # damage that also hits what stands around the archive: the archive is repaired all the same
+        with vx.open_container(str(exe)) as c: arc0 = c.arc_start
+        def around(tag, *places):
+            out = d / f"{mode}_{tag}.repaired.exe"; r = vfa("r", scribble(exe, d / f"{mode}_{tag}.exe", *places), expect=None)
+            return r, out.read_bytes() if out.exists() else b""
+        r5, o5 = around("end", (n - 100, 100)); r6, o6 = around("cookie", (n - 88, 20)); got = [o5 == b, o6 == b]
+        if mode == "sfi":                                 # the manifest itself is not covered, and that is said
+            r7, o7 = around("settings", (arc0 - 60, 200)); r8, o8 = around("settings2", (arc0 - 8, 8))
+            got += [o7[:arc0 - 60] == b[:arc0 - 60] and o7[arc0:] == b[arc0:] and "manifest" in r7.stdout, r8.returncode == 0 and "No damage" in r8.stdout and "manifest" in r8.stdout and not o8]
+        check(f"vfa2 recovery: {mode.upper()} with damage to the manifest or to the end of the file, too: the archive is repaired", all(got), f"{got} {r5.stderr[-200:]}{r6.stderr[-200:]}")
 
 # ================================================================ VFA2 M4: vulp-lz + cross-chunk dedup
 

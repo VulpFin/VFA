@@ -1372,6 +1372,7 @@ def cmd_repair(args):
         print(f"Repaired {path}: {rep['blocks']} of {lay.blocks} blocks and {rep['packets']} of {lay.packets} recovery packets were damaged.\n"
               f"The archive in {out} matches its SHA-256 digest.")
     if rep["program"]: print("Only the archive was checked: recovery data does not cover the program in front of it.")
+    if rep["manifest"]: print("The installer's own settings (its manifest), which recovery data does not cover either, are damaged. Build the installer again from the archive.")
 
 def cmd_recovery(args):
     """Add recovery data to an existing VFA2 archive, replace it, or remove it (0). The archive itself stays the same."""

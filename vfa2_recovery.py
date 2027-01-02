@@ -236,10 +236,14 @@ class Survey:
                 if len(hits) < 8: hits.append(i)          # a damaged length: the blocks' CRC32s decide
                 i = b.find(vx.MANIFEST_MAGIC, i + 1)
             out += [end + i + len(vx.MANIFEST_MAGIC) for i in hits]
-        view = vx._FileView(self.f, 0, self.file_size)
+        view = vx._FileView(self.f, 0, self.file_size); back = []; front = list(out)
         for e in (self.file_size, vx._authenticode_end(view, self.file_size)):
-            out += [e - self.lay.length, e - vx.PYI_COOKIE_LEN - self.lay.length]
-        return list(dict.fromkeys(out))
+            c = e - vx.PYI_COOKIE_LEN; ends = (e, c) if view[max(0, c):max(0, c) + len(vx.PYI_MAGIC)] != vx.PYI_MAGIC else (c, e)
+            back += [x - self.lay.length for x in ends]
+        out = list(dict.fromkeys(out + back))
+        # the best guess, for when no block is left that tells
+        self.guess = out.index(next((s for s in front if s in back), next((s for s in back if 0 <= s - end <= MAX_MANIFEST), front[-1])))
+        return out
 
     def read_block(self, i, start):
         """Block i, if the archive begins at start; short if the file ends first."""
@@ -283,6 +287,20 @@ class Survey:
             if not self.good(i, part): raise VFAError("The recovery data contradicts itself; the archive cannot be repaired.")
             yield i, part
 
+def _cookie(f, size, out, arc, length) -> bytes:
+    """What pack_sfi puts after an archive in which PyInstaller's magic occurs: a copy of the cookie of the program, the first
+    `size` bytes of f, with its length counted from there (see pack_sfi.pyi_trailer). b"" if there is no need for one."""
+    m = vx.PYI_MAGIC; pos = arc; tail = b""; base = max(0, size - (1 << 24)); f.seek(base); program = f.read(size - base); i = program.rfind(m)
+    if i < 0 or i + vx.PYI_COOKIE_LEN > len(program): return b""
+    while pos < arc + length:
+        out.seek(pos); b = out.read(min(1 << 20, arc + length - pos)); pos += len(b)
+        if not b: return b""
+        if m in tail + b:
+            n = struct.unpack_from(">I", program, i + 8)[0] + arc + length - (base + i)
+            return program[i:i + 8] + struct.pack(">I", n) + program[i + 12:i + vx.PYI_COOKIE_LEN] if n < 1 << 32 else b""
+        tail = b[1 - len(m):]
+    return b""
+
 def _copy(f, pos, n, out):
     f.seek(pos)
     while n > 0:
@@ -290,12 +308,16 @@ def _copy(f, pos, n, out):
         if not b: return
         out.write(b); n -= len(b)
 
-def _verified(path, arc=None, lay=None) -> bool:
-    """Is the archive in this file undamaged (and does it begin at arc, with the recovery data lay)?"""
+def _verified(path, arc=None, lay=None, report=None) -> bool:
+    """Is the archive in this file undamaged (and is it the one that lay belongs to, beginning at arc)? Whether its recovery
+    data is found from there is only reported: a damaged manifest stands in the way, and it is not covered."""
     import vfa2
     try:
         with vfa2.Archive2(path) as c:
-            return (lay is None or (c.arc_start == arc and c.recovery is not None and c.recovery.same(lay))) and bool(c.verify_digest())
+            if lay is not None:
+                if c.arc_start != arc or c.buf[c.footer_pos:c.footer_pos + vfa2.FOOTER_SIZE] != lay.footer: return False
+                report["manifest"] = c.recovery is None
+            return bool(c.verify_digest())
     except VFAError: return False
 
 def repair(path, out, name) -> dict:
@@ -308,23 +330,27 @@ def repair(path, out, name) -> dict:
         if lay is None:
             raise VFAError("No usable recovery data was found in this file." + (" But the archive itself is undamaged." if _verified(path) else ""))
         gone = s.beyond(); lost = sum(map(len, s.lost.values())); groups_gone = s.known.count(0)
-        report = {"layout": lay, "blocks": lost, "packets": s.damaged_packets, "program": False}
+        report = {"layout": lay, "blocks": lost, "packets": s.damaged_packets, "program": False, "manifest": False}
         if gone:
             raise VFAError(f"Too much is damaged: {lost} of {lay.blocks} blocks of {lay.block} bytes are lost, and {gone} of them are in "
                            f"places with too little recovery data left ({len(s.packets)} of {lay.packets} packets are undamaged).")
-        f.seek(0); plain = s.first <= 0 or f.read(len(MAGIC)) == MAGIC
-        found = [w for w in s.where if w < UNKNOWN]; begin, end = (s.starts[found[0]], s.starts[found[-1]]) if found else (s.starts[0],) * 2
+        f.seek(0); head = f.read(len(MAGIC)); plain = s.first <= 0 or head == MAGIC; inside = "No usable recovery data was found in this file, only that of an archive inside it."
+        if not plain and head in (b"VFA1", b"VFA2"): raise VFAError(inside)
+        found = [w for w in s.where if w < UNKNOWN] or [s.guess]; begin, end = s.starts[found[0]], s.starts[found[-1]]
+        rest = max(0, s.file_size - end - lay.length); f.seek(end + lay.length); cut = False
+        if not plain and rest <= vx.PYI_COOKIE_LEN and not (rest == vx.PYI_COOKIE_LEN and f.read(len(vx.PYI_MAGIC)) == vx.PYI_MAGIC):
+            cut = vx._authenticode_end(vx._FileView(f, 0, s.file_size), s.file_size) == s.file_size      # and not the padding of a signature
         report["program"] = not plain
-        if not lost and not s.damaged_packets and not groups_gone and s.first == s.last and begin == end and len(set(found)) == 1 \
+        if not lost and not s.damaged_packets and not groups_gone and s.first == s.last and begin == end and len(set(found)) == 1 and not (cut and rest) \
                 and (not plain or (begin == lay.size and begin + lay.length == s.file_size)):
-            if _verified(path, begin, lay): return report
-            raise VFAError("No usable recovery data was found in this file, only that of an archive inside it.")
+            if _verified(path, begin, lay, report): return report
+            raise VFAError(inside)
         if not plain: _copy(f, 0, s.first, out)
         at = out.tell(); out.seek(at + lay.size)
         if not plain:                                     # a manifest stands between the packets and the archive
             between = begin - (s.last + lay.size)
             if 0 < between <= MAX_MANIFEST: _copy(f, s.last + lay.size, between, out)
-        arc = out.tell(); now = found[0] if found else 0
+        arc = out.tell(); now = found[0]
         for i in range(lay.blocks):
             w = s.where[i]
             if w == LOST: continue
@@ -333,10 +359,11 @@ def repair(path, out, name) -> dict:
         for g in list(s.lost):
             for i, part in s.rebuild(g): out.seek(arc + (i << lay.log)); out.write(part)
         out.seek(arc + lay.length); out.truncate()
-        if not plain: _copy(f, end + lay.length, s.file_size, out)
+        if cut: b = _cookie(f, s.first, out, arc, lay.length); out.seek(arc + lay.length); out.write(b)
+        elif not plain: _copy(f, end + lay.length, s.file_size, out)
         _write_packets(out, at, arc, lay)
         out.flush()
-    if not _verified(name, arc, lay):
+    if not _verified(name, arc, lay, report):
         raise VFAError("The repaired archive does not match its SHA-256 digest" + (", because parts whose recovery data is gone "
                        "are damaged too." if groups_gone else ": this recovery data does not fit this archive."))
     return report
