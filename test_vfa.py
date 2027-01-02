@@ -2709,6 +2709,20 @@ def t_create(work, fmt):
     evs = run(arc, argv, items=items + [(str(d / "missing"), "missing")])
     check(f"{fmt} creation: a job that fails says why and keeps the old archive",
           evs[-1][0] == "error" and "missing" in evs[-1][1] and arc.read_bytes() == before, str(evs[-1]))
+    # an archive that cannot be replaced: say why, as far as Windows tells
+    denied = PermissionError(13, "Access is denied"); in_use = PermissionError(13, "in use"); in_use.winerror = 32
+    hint = lambda e, **kw: C.replace_hint(str(arc), e, **{"windows": True, **kw})
+    usual = hint(denied); arc.chmod(0o444)
+    try:
+        check(f"{fmt} creation: only an archive that is read-only is called read-only",
+              "read-only" in hint(denied) and "another program" not in hint(denied) and "another program" in usual and "read-only" not in usual
+              and "another program" in hint(in_use) and "read-only" not in hint(in_use)
+              and hint(OSError(28, "No space left on device")) == hint(denied, windows=False) == "", f"{hint(denied)} {usual} {hint(in_use)}")
+        if os.name == "nt":
+            evs = run(arc, argv)
+            check(f"{fmt} creation: a read-only archive is not replaced, and the message says why",
+                  evs[-1][0] == "error" and "read-only" in evs[-1][1] and arc.read_bytes() == before and not list(arc.parent.glob("*.part")), str(evs[-1]))
+    finally: arc.chmod(0o644)
     (d / "big.bin").write_bytes(rnd.randbytes(1 << 20) * 64)
     job = C.Job(str(arc), [(str(d / "big.bin"), "big.bin")], C.create_argv(str(arc), fmt, "Maximum")); part = pathlib.Path(job.part)
     while not part.exists() and job.proc.is_alive(): time.sleep(0.01)

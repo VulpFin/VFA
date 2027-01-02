@@ -16,7 +16,7 @@ Two things differ from typing `vfa c out.vfa <full path>`:
 The first half (names, jobs) does not need Tk; test_vfa.py runs it without a display.
 """
 import multiprocessing as mp
-import os, pathlib, queue, secrets, shutil, sys, threading, time
+import os, pathlib, queue, secrets, shutil, stat, sys, threading, time
 from typing import List, Optional, Tuple
 
 try:
@@ -127,6 +127,17 @@ def _work(conn, output, part, items, argv, password):
         try: conn.send(("error", text))
         except OSError: pass                                     # the window is gone
 
+def replace_hint(output: str, e: OSError, windows=os.name == "nt") -> str:
+    """What to add to the message when the finished archive could not take the place of output. Windows says "Access is
+    denied" both for a read-only file and for one that is open; elsewhere neither of them prevents the replacement."""
+    if not windows or not isinstance(e, PermissionError): return ""
+    try: mode = os.stat(output).st_mode
+    except OSError: return ""
+    in_use = getattr(e, "winerror", None) in (32, 33)        # sharing or lock violation
+    if not in_use and not mode & stat.S_IWRITE:
+        return "\nThe archive that is there is marked read-only. Clear Read-only in its properties, or choose another name."
+    return "\nIs it open in another program?" + ("" if in_use else " If not, you may not have permission to replace it.")
+
 class Job:
     """One archive being created. Call poll() regularly; after its last event ("done" or "error") the job is over."""
     def __init__(self, output: str, items: List[Tuple[str, str]], argv: List[str], password: Optional[str] = None):
@@ -158,7 +169,7 @@ class Job:
                 if os.path.exists(self.output) and os.name != "nt": shutil.copymode(self.output, self.part)
                 os.replace(self.part, self.output)
             except OSError as e:
-                ev = ("error", f"Cannot write {self.output}: {e.strerror or e}.\nIs it open in another program?")
+                ev = ("error", f"Cannot write {self.output}: {e.strerror or e}.{replace_hint(self.output, e)}")
         self._cleanup()
         return ev
 
