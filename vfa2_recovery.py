@@ -331,21 +331,24 @@ def repair(path, out, name) -> dict:
             f.seek(0); anew = f" 'vfa rr {path}' makes new recovery data for it." if f.read(len(MAGIC)) in (MAGIC, b"VFA2") else ""
             raise VFAError("No usable recovery data was found in this file." + (" But the archive itself is undamaged." + anew if _verified(path) else ""))
         gone = s.beyond(); lost = sum(map(len, s.lost.values())); groups_gone = s.known.count(0)
-        report = {"layout": lay, "blocks": lost, "packets": s.damaged_packets, "program": False, "manifest": False}
+        report = {"layout": lay, "blocks": lost, "packets": s.damaged_packets, "program": False, "manifest": False, "cookie": False}
         if gone:
             raise VFAError(f"Too much is damaged: {lost} of {lay.blocks} blocks of {lay.block} bytes are lost, and {gone} of them are in "
                            f"places with too little recovery data left ({len(s.packets)} of {lay.packets} packets are undamaged).")
         f.seek(0); head = f.read(len(MAGIC)); plain = s.first <= 0 or head == MAGIC; inside = "No usable recovery data was found in this file, only that of an archive inside it."
         if not plain and head in (b"VFA1", b"VFA2"): raise VFAError(inside)
         found = [w for w in s.where if w < UNKNOWN] or [s.guess]; begin, end = s.starts[found[0]], s.starts[found[-1]]
-        rest = max(0, s.file_size - end - lay.length); f.seek(end + lay.length); cut = False
-        if not plain and rest <= vx.PYI_COOKIE_LEN and not (rest == vx.PYI_COOKIE_LEN and f.read(len(vx.PYI_MAGIC)) == vx.PYI_MAGIC):
-            cut = vx._authenticode_end(vx._FileView(f, 0, s.file_size), s.file_size) == s.file_size      # and not the padding of a signature
+        # an installer may end in a copy of its program's cookie: make it anew if it is cut off or damaged beyond recognition.
+        # If just its fields differ, there is no telling which of the two is right. (Nothing of this if there is a signature.)
+        rest = max(0, s.file_size - end - lay.length); f.seek(end + lay.length); last = f.read(vx.PYI_COOKIE_LEN + 1)
+        open_end = not plain and rest <= vx.PYI_COOKIE_LEN and vx._authenticode_end(vx._FileView(f, 0, s.file_size), s.file_size) == s.file_size
+        cut = open_end and not (rest == vx.PYI_COOKIE_LEN and last[:len(vx.PYI_MAGIC)] == vx.PYI_MAGIC)
         report["program"] = not plain
         if not lost and not s.damaged_packets and not groups_gone and s.first == s.last and begin == end and len(set(found)) == 1 and not (cut and rest) \
                 and (not plain or (begin == lay.size and begin + lay.length == s.file_size)):
-            if _verified(path, begin, lay, report): return report
-            raise VFAError(inside)
+            if not _verified(path, begin, lay, report): raise VFAError(inside)
+            cookie = _cookie(f, s.first, f, begin, lay.length) if open_end else last
+            if rest or not cookie or not open_end: report["cookie"] = cookie != last; return report
         need = lay.size + lay.length + (0 if plain else s.first); folder = os.path.dirname(os.path.abspath(name)); free = shutil.disk_usage(folder).free
         if free < need: raise VFAError(f"Not enough free space in {folder}: the repaired copy needs {size_text(need)}, {size_text(free)} are free.")
         if not plain: _copy(f, 0, s.first, out)
@@ -363,7 +366,9 @@ def repair(path, out, name) -> dict:
             for i, part in s.rebuild(g): out.seek(arc + (i << lay.log)); out.write(part)
         out.seek(arc + lay.length); out.truncate()
         if cut: b = _cookie(f, s.first, out, arc, lay.length); out.seek(arc + lay.length); out.write(b)
-        elif not plain: _copy(f, end + lay.length, s.file_size, out)
+        elif not plain:
+            _copy(f, end + lay.length, s.file_size, out)
+            if open_end: report["cookie"] = _cookie(f, s.first, out, arc, lay.length) != last
         _write_packets(out, at, arc, lay)
         out.flush()
     if not _verified(name, arc, lay, report):

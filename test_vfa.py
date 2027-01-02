@@ -1721,6 +1721,9 @@ def t2_recovery(work, corpus, quick):
             out = d / f"{mode}_{tag}.repaired.exe"; r = vfa("r", scribble(exe, d / f"{mode}_{tag}.exe", *places), expect=None)
             return r, out.read_bytes() if out.exists() else b""
         r5, o5 = around("end", (n - 100, 100)); r6, o6 = around("cookie", (n - 88, 20)); got = [o5 == b, o6 == b]
+        r9, o9 = around("field", (n - 60, 4)); got.append(r9.returncode == 0 and "do not match the program" in r9.stdout and not o9)
+        r9, o9 = around("field2", (n - 60, 4), (arc0 + 70, 4)); got.append("do not match the program" in r9.stdout and o9[:-88] == b[:-88]); got.append("do not match" not in vfa("r", exe).stdout)
+        short = d / f"{mode}_short.exe"; short.write_bytes(b[:-88]); vfa("r", short); got.append((d / f"{mode}_short.repaired.exe").exists() and (d / f"{mode}_short.repaired.exe").read_bytes() == b)
         if mode == "sfi":                                 # the manifest itself is not covered, and that is said
             r7, o7 = around("settings", (arc0 - 60, 200)); r8, o8 = around("settings2", (arc0 - 8, 8))
             got += [o7[:arc0 - 60] == b[:arc0 - 60] and o7[arc0:] == b[arc0:] and "manifest" in r7.stdout, r8.returncode == 0 and "No damage" in r8.stdout and "manifest" in r8.stdout and not o8]

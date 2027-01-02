@@ -1376,6 +1376,7 @@ def cmd_repair(args):
         print(f"Repaired {path}: {rep['blocks']} of {lay.blocks} blocks and {rep['packets']} of {lay.packets} recovery packets were damaged.\n"
               f"The archive in {out} matches its SHA-256 digest.")
     if rep["program"]: print("Only the archive was checked: recovery data does not cover the program in front of it.")
+    if rep["cookie"]: print("The last 88 bytes of the file do not match the program in front of it: one of them is damaged, and it may not start. Build it again from the archive.")
     if rep["manifest"]: print("The installer's own settings (its manifest), which recovery data does not cover either, are damaged. Build the installer again from the archive.")
 
 def cmd_recovery(args):
