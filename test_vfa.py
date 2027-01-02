@@ -1648,6 +1648,11 @@ def t2_recovery(work, corpus, quick):
     check(f"vfa2 recovery: random damage gives the original or a refusal {stats}", not bad and all(stats.values()), str(bad[:5]))
     mine = RC.Layout.plan(foot(500), 5); head = lambda g: RC.HEAD.pack(RC.MAGIC, 1, 2, 9, 5, g, 0, mine.footer, 0)
     check("vfa2 recovery: a packet that claims more groups than there are blocks is ignored", RC.Layout.parse(head(1)) is not None and RC.Layout.parse(head(2)) is None and RC.Layout.parse(head(10 ** 8)) is None)
+    import types
+    real = RC.shutil; RC.shutil = types.SimpleNamespace(disk_usage=lambda p: types.SimpleNamespace(free=len(full) - 1)); b = bytearray(full); b[-9] ^= 1
+    try: r = repair(bytes(b))
+    finally: RC.shutil = real
+    check("vfa2 recovery: too little space for the repaired copy is said before it is written", "Not enough free space" in str(r) and not o.stat().st_size, str(r)[:200])
     # 5. without the C codec: the same bytes
     code = ("import sys; sys.path.insert(0, sys.argv[1]); sys.modules['_vulp'] = None\nimport vfa2, vfa2_recovery as RC; assert not vfa2.NATIVE\n"
             "with open(sys.argv[2], 'r+b') as f: RC.add(f, 20)\n"

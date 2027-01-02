@@ -16,7 +16,7 @@ every block of its group, so that it is known which ones are lost, and a copy of
     Survey(f)                look for packets in a file that may be damaged, and check every block
     repair(path, out, name)  write a repaired copy
 """
-import array, collections, os, struct, zlib
+import array, collections, os, shutil, struct, zlib
 from concurrent.futures import ThreadPoolExecutor
 
 import vfa_extract as vx
@@ -345,6 +345,8 @@ def repair(path, out, name) -> dict:
                 and (not plain or (begin == lay.size and begin + lay.length == s.file_size)):
             if _verified(path, begin, lay, report): return report
             raise VFAError(inside)
+        need = lay.size + lay.length + (0 if plain else s.first); folder = os.path.dirname(os.path.abspath(name)); free = shutil.disk_usage(folder).free
+        if free < need: raise VFAError(f"Not enough free space in {folder}: the repaired copy needs {size_text(need)}, {size_text(free)} are free.")
         if not plain: _copy(f, 0, s.first, out)
         at = out.tell(); out.seek(at + lay.size)
         if not plain:                                     # a manifest stands between the packets and the archive
